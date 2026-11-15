@@ -105,7 +105,7 @@ export function HomeScreen({ navigation }) {
           </Pressable>
         }
       />
-      {!conversationReady ? (
+      {!conversationReady && !conversation ? (
         <View style={styles.center}>
           <ActivityIndicator color={colors.teal} />
         </View>

@@ -26,6 +26,7 @@ import { StarredScreen } from './src/screens/StarredScreen';
 import { ChatProvider } from './src/state/ChatContext';
 import { ThemeProvider, useColors } from './src/theme';
 import { ToastProvider } from './src/toast';
+import { WallpaperProvider } from './src/wallpaper';
 
 const Stack = createNativeStackNavigator();
 
@@ -95,13 +96,15 @@ export default function App() {
   return (
     <SafeAreaProvider>
       <ThemeProvider>
-        <AuthProvider>
-          <AppLockProvider>
-            <ChatProvider>
-              <Root />
-            </ChatProvider>
-          </AppLockProvider>
-        </AuthProvider>
+        <WallpaperProvider>
+          <AuthProvider>
+            <AppLockProvider>
+              <ChatProvider>
+                <Root />
+              </ChatProvider>
+            </AppLockProvider>
+          </AuthProvider>
+        </WallpaperProvider>
       </ThemeProvider>
     </SafeAreaProvider>
   );

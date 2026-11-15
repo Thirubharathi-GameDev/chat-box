@@ -95,26 +95,21 @@ export function ChatProvider({ children }) {
     }
 
     let cancel = false;
-    setConversationReady(false);
+    // Hydrate from disk first so Home never waits on the network.
     loadConversation(user.id).then((cached) => {
-      if (!cancel && cached) {
-        setConversation(cached);
-        setConversationReady(true);
-      }
+      if (cancel) return;
+      if (cached) setConversation(cached);
+      setConversationReady(true);
     });
-    api('/api/conversation', { token })
+    api('/api/conversation', { token, timeoutMs: 8000 })
       .then((data) => {
         if (cancel) return;
         setConversation(data.conversation);
         if (data.conversation) saveConversation(user.id, data.conversation);
+        setConversationReady(true);
       })
       .catch(() => {
-        if (cancel) return;
-        loadConversation(user.id).then((cached) => {
-          if (!cancel && cached) setConversation(cached);
-        });
-      })
-      .finally(() => {
+        // Keep the cached conversation already shown.
         if (!cancel) setConversationReady(true);
       });
 

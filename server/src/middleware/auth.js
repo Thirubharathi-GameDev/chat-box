@@ -8,13 +8,13 @@ const USER_SELECT =
 export function signToken(user) {
   const secret = process.env.JWT_SECRET;
   if (!secret) throw new HttpError(500, 'Server auth is not configured.');
+  // No expiresIn — stay signed in until the user logs out (or logout-everywhere).
   return jwt.sign(
     {
       sub: user._id.toString(),
       tv: user.tokenVersion || 0,
     },
-    secret,
-    { expiresIn: '30d' }
+    secret
   );
 }
 

@@ -49,6 +49,7 @@ import { useChat } from '../state/ChatContext';
 import { font, useColors } from '../theme';
 import { useToast } from '../toast';
 import { KeyboardScreen } from '../useKeyboardInset';
+import { ChatWallpaper } from '../wallpaper';
 import { setAppBadge, setOpenConversation } from '../notifications';
 import { decryptText, encryptText, loadOrCreateKeyPair } from '../e2ee';
 import { useChatFeed } from '../hooks/useChatList';
@@ -190,12 +191,16 @@ export function ChatScreen({ navigation, route }) {
     setShowJump(false);
     setStickyDate('');
     Promise.all([loadMessages(user.id, conversationId), loadMarks(user.id, conversationId)]).then(([cached, marks]) => {
+      if (cancel) return;
       marksRef.current = marks;
-      if (cancel || !cached.length) return;
-      setMessages(applyMarks(cached, marks));
+      if (cached.length) setMessages(applyMarks(cached, marks));
+      // Open from local storage right away — network sync fills in afterward.
       setLoading(false);
+      setTimeout(() => {
+        allowOlder.current = true;
+      }, 400);
     });
-    api(`/api/conversation/${conversationId}/messages?limit=100`, { token })
+    api(`/api/conversation/${conversationId}/messages?limit=100`, { token, timeoutMs: 10000 })
       .then(async (data) => {
         if (cancel) return;
         const [cached, marks] = await Promise.all([
@@ -217,18 +222,9 @@ export function ChatScreen({ navigation, route }) {
           saveMessages(user.id, conversationId, withFiles);
         });
       })
-      .catch(async (err) => {
+      .catch(async () => {
         if (cancel) return;
-        const cached = await loadMessages(user.id, conversationId);
-        if (!cached.length) Alert.alert('Chat', err.message);
-      })
-      .finally(() => {
-        if (!cancel) {
-          setLoading(false);
-          setTimeout(() => {
-            allowOlder.current = true;
-          }, 600);
-        }
+        // Offline / slow net: keep whatever was already loaded from cache.
       });
     return () => {
       cancel = true;
@@ -1127,19 +1123,14 @@ export function ChatScreen({ navigation, route }) {
   }
 
   function playNextVoice(afterId) {
-    const played = playedVoiceRef.current;
-    const list = messagesRef.current.filter((item) => item.type === 'voice' && !item.deleted);
+    const list = messagesRef.current.filter((item) => !item.deleted);
     const index = list.findIndex((item) => (item.id || item.clientId) === afterId);
     if (index < 0) return;
-    for (let cursor = index + 1; cursor < list.length; cursor += 1) {
-      const next = list[cursor];
-      const nextId = next.id || next.clientId;
-      if (!localVoiceUri(next)) continue;
-      if (next.senderId === user.id) continue;
-      if (played.has(nextId) || (next.id && played.has(next.id))) continue;
-      startVoice(next, 0).catch(() => {});
-      return;
-    }
+    const next = list[index + 1];
+    // Only continue if the immediate next message is also a voice note.
+    if (!next || next.type !== 'voice') return;
+    if (!localVoiceUri(next)) return;
+    startVoice(next, 0).catch(() => {});
   }
 
   async function startVoice(message, position) {
@@ -1559,6 +1550,7 @@ export function ChatScreen({ navigation, route }) {
         <ChatSkeleton />
       ) : (
         <View style={styles.chatPane}>
+          <ChatWallpaper />
           <FlatList
             ref={listRef}
             style={styles.flex}
@@ -1719,6 +1711,8 @@ function makeChatStyles(colors) {
   },
   chatPane: {
     flex: 1,
+    position: 'relative',
+    overflow: 'hidden',
   },
   center: {
     flex: 1,

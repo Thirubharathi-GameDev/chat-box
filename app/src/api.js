@@ -37,7 +37,7 @@ function withTimeout(promise, ms, label = 'Request timed out') {
   });
 }
 
-export async function api(path, { token, method = 'GET', body, form } = {}) {
+export async function api(path, { token, method = 'GET', body, form, timeoutMs = 12000 } = {}) {
   const headers = {};
   if (token) headers.Authorization = `Bearer ${token}`;
 
@@ -51,8 +51,13 @@ export async function api(path, { token, method = 'GET', body, form } = {}) {
 
   let response;
   try {
-    response = await fetch(`${getApiUrl()}${path}`, { method, headers, body: payload });
-  } catch {
+    response = await withTimeout(
+      fetch(`${getApiUrl()}${path}`, { method, headers, body: payload }),
+      timeoutMs,
+      'Can’t reach the server. Use the same Wi-Fi and check that it is running.'
+    );
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
     throw new ApiError('Can’t reach the server. Use the same Wi-Fi and check that it is running.', 0);
   }
 
@@ -69,7 +74,7 @@ export async function uploadProfilePhoto(token, uri) {
   const type = name.endsWith('.png') ? 'image/png' : 'image/jpeg';
   const form = new FormData();
   form.append('file', { uri: prepared, name, type });
-  return api('/api/me/photo', { token, method: 'POST', form });
+  return api('/api/me/photo', { token, method: 'POST', form, timeoutMs: UPLOAD_TIMEOUT_MS });
 }
 
 export async function compressImage(uri, { maxWidth = 1280, quality = 0.68 } = {}) {
@@ -95,7 +100,7 @@ async function uploadThroughServer(token, uri, kind) {
   const type = kind === 'image' ? (name.endsWith('.png') ? 'image/png' : 'image/jpeg') : 'audio/mp4';
   const form = new FormData();
   form.append('file', { uri, name, type });
-  return withTimeout(api('/api/media', { token, method: 'POST', form }), UPLOAD_TIMEOUT_MS, 'Upload timed out');
+  return api('/api/media', { token, method: 'POST', form, timeoutMs: UPLOAD_TIMEOUT_MS });
 }
 
 async function getSignedUpload(token, kind) {

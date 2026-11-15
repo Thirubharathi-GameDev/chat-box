@@ -16,6 +16,7 @@ import { loadPushEnabled, savePushEnabled, syncAccountPush } from '../notificati
 import { useChat } from '../state/ChatContext';
 import { font, themes, useColors, useTheme } from '../theme';
 import { KeyboardScreen } from '../useKeyboardInset';
+import { useWallpaper, wallpapers } from '../wallpaper';
 
 function SettingRow({ title, value, onValueChange, disabled, colors, last }) {
   return (
@@ -70,6 +71,7 @@ export function ProfileScreen({ navigation }) {
   const { conversation } = useChat();
   const appLock = useAppLock();
   const { id, setTheme } = useTheme();
+  const { id: wallpaperId, setWallpaper } = useWallpaper();
   const colors = useColors();
   const [name, setName] = useState(user?.displayName || '');
   const [mood, setMood] = useState(user?.mood || '');
@@ -366,6 +368,80 @@ export function ProfileScreen({ navigation }) {
                 </View>
                 <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                   <Text style={{ color: colors.text, fontFamily: font.bold, fontSize: 14, flex: 1 }}>{theme.name}</Text>
+                  {selected ? <Ionicons name="checkmark-circle" size={18} color={colors.teal} /> : null}
+                </View>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <Text style={{ color: colors.text, fontFamily: font.bold, fontSize: 18, marginBottom: 12 }}>Chat wallpaper</Text>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 22 }}>
+          {wallpapers.map((paper) => {
+            const selected = paper.id === wallpaperId;
+            const previewIcon =
+              paper.id === 'hearts'
+                ? 'heart'
+                : paper.id === 'stars'
+                  ? 'star'
+                  : paper.id === 'leaves'
+                    ? 'leaf'
+                    : paper.id === 'blooms'
+                      ? 'flower'
+                      : paper.id === 'sparkles'
+                        ? 'sparkles'
+                        : paper.id === 'rain'
+                          ? 'water-outline'
+                          : paper.id === 'dots'
+                            ? 'ellipse'
+                            : 'square-outline';
+            return (
+              <Pressable
+                key={paper.id}
+                onPress={() => setWallpaper(paper.id)}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                accessibilityLabel={`${paper.name} wallpaper`}
+                style={({ pressed }) => ({
+                  width: '47%',
+                  backgroundColor: colors.surface,
+                  borderRadius: 16,
+                  padding: 10,
+                  transform: [{ scale: pressed ? 0.98 : 1 }],
+                  borderWidth: selected ? 1.5 : 1,
+                  borderColor: selected ? colors.teal : colors.line,
+                })}
+              >
+                <View
+                  style={{
+                    height: 52,
+                    borderRadius: 12,
+                    backgroundColor: colors.background,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    marginBottom: 8,
+                    overflow: 'hidden',
+                    borderWidth: 1,
+                    borderColor: colors.line,
+                  }}
+                >
+                  {paper.id === 'none' ? (
+                    <View style={{ width: '100%', height: '100%', backgroundColor: colors.background }} />
+                  ) : (
+                    <View style={{ flexDirection: 'row', gap: 10, opacity: 0.55 }}>
+                      <Ionicons name={previewIcon} size={14} color={colors.teal} />
+                      <Ionicons name={previewIcon} size={18} color={colors.teal} />
+                      <Ionicons name={previewIcon} size={12} color={colors.teal} />
+                    </View>
+                  )}
+                </View>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: colors.text, fontFamily: font.bold, fontSize: 14 }}>{paper.name}</Text>
+                    <Text style={{ color: colors.muted, fontFamily: font.medium, fontSize: 11, marginTop: 2 }} numberOfLines={1}>
+                      {paper.line}
+                    </Text>
+                  </View>
                   {selected ? <Ionicons name="checkmark-circle" size={18} color={colors.teal} /> : null}
                 </View>
               </Pressable>

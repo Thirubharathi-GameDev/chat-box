@@ -16,43 +16,38 @@ export function AuthProvider({ children }) {
     let cancel = false;
     (async () => {
       try {
-        const stored = await SecureStore.getItemAsync(TOKEN_KEY);
-        if (!stored) return;
-        const cached = await loadCachedUser();
-        if (!cancel && cached) {
-          setToken(stored);
-          setUser(cached);
+        const [stored, cached] = await Promise.all([
+          SecureStore.getItemAsync(TOKEN_KEY),
+          loadCachedUser(),
+        ]);
+        if (cancel) return;
+
+        if (!stored) {
+          setReady(true);
+          return;
         }
+
+        // Open immediately from local session — never wait on the network.
+        setToken(stored);
+        if (cached) setUser(cached);
+        setReady(true);
+
         try {
-          const data = await api('/api/me', { token: stored });
+          const data = await api('/api/me', { token: stored, timeoutMs: 8000 });
           if (cancel) return;
-          setToken(stored);
           setUser(data.user);
           await saveCachedUser(data.user);
         } catch (error) {
           if (cancel) return;
-          if (isOfflineError(error)) {
-            if (cached) {
-              setToken(stored);
-              setUser(cached);
-            } else {
-              setToken(stored);
-            }
-            return;
-          }
+          if (isOfflineError(error)) return;
           if (error?.status === 401 || error?.status === 403) {
             await SecureStore.deleteItemAsync(TOKEN_KEY).catch(() => {});
             await saveCachedUser(null);
             setToken(null);
             setUser(null);
-          } else if (cached) {
-            setToken(stored);
-            setUser(cached);
           }
         }
       } catch {
-        // Keep whatever was restored from cache.
-      } finally {
         if (!cancel) setReady(true);
       }
     })();
