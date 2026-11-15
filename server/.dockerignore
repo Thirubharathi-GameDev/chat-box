@@ -3,4 +3,8 @@ node_modules
 .git
 *.log
 *firebase-adminsdk*.json
+firebase-service-account.json
 .DS_Store
+scripts
+*.md
+.gitignore

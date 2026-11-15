@@ -4,6 +4,9 @@ import { Conversation } from '../models/Conversation.js';
 import { Message } from '../models/Message.js';
 import { User } from '../models/User.js';
 import { HttpError } from '../errors.js';
+import { logger } from '../logger.js';
+import { allow } from '../throttle.js';
+import { assertEditPayload, assertObjectId, assertSendPayload, cleanReaction } from '../socketValidate.js';
 import { createChatMessage } from '../services/messages.js';
 import { sendPush } from '../services/push.js';
 import { markDelivered, markRead } from '../services/receipts.js';
@@ -14,13 +17,6 @@ const viewing = new Map();
 const viewingGrace = new Map();
 const offlineGrace = new Map();
 let io;
-
-function cleanReaction(value) {
-  const emoji = String(value || '').trim();
-  if (!emoji || emoji.length > 32 || /[a-z]/i.test(emoji)) return '';
-  if (!/[^\u0000-\u007f]/.test(emoji)) return '';
-  return emoji;
-}
 
 function userRoom(id) {
   return `user:${id.toString()}`;
@@ -75,7 +71,6 @@ function setForeground(socket, active) {
   const was = isUserPresent(userId);
   socket.data.foreground = Boolean(active);
   if (!active) {
-    // Keep "viewing" briefly so a flaky socket does not drop live messages / spam push.
     clearGrace(viewingGrace, userId);
     viewingGrace.set(
       String(userId),
@@ -96,7 +91,7 @@ function setForeground(socket, active) {
     });
   }
   broadcastPresence(userId, now).catch((err) => {
-    if (!/client was closed/i.test(err.message || '')) console.warn('Presence failed.', err.message);
+    if (!/client was closed/i.test(err.message || '')) logger.warn({ err: err.message }, 'Presence failed');
   });
 }
 
@@ -135,11 +130,13 @@ export function emitProfileUpdate(user) {
     userId: user._id.toString(),
     displayName: user.displayName || '',
     photoUrl: user.photoUrl || '',
+    mood: user.mood || '',
+    moodEmoji: user.moodEmoji || '',
   });
 }
 
 async function broadcastPresence(userId, online) {
-  const user = await User.findById(userId).select('partnerId lastSeenAt');
+  const user = await User.findById(userId).select('partnerId lastSeenAt').lean();
   if (!user?.partnerId) return;
   let lastSeenAt = user.lastSeenAt;
   if (!online) {
@@ -154,40 +151,55 @@ async function broadcastPresence(userId, online) {
 }
 
 async function publishReceipts(readerId, conversationId, status) {
-  const messageIds = status === 'read'
-    ? await markRead(conversationId, readerId)
-    : await markDelivered(conversationId, readerId);
-  if (!messageIds.length) return;
-  const user = await User.findById(readerId).select('partnerId');
+  const messageIds =
+    status === 'read' ? await markRead(conversationId, readerId) : await markDelivered(conversationId, readerId);
+  if (!messageIds.length && status !== 'read') return;
+  const user = await User.findById(readerId).select('partnerId').lean();
   if (!user?.partnerId) return;
-  io.to(userRoom(user.partnerId)).emit('message:status', {
-    conversationId: String(conversationId),
-    status,
-    messageIds,
-  });
+  if (messageIds.length) {
+    io.to(userRoom(user.partnerId)).emit('message:status', {
+      conversationId: String(conversationId),
+      status,
+      messageIds,
+    });
+  }
+  if (status === 'read') {
+    io.to(userRoom(user.partnerId)).emit('conversation:unread', {
+      conversationId: String(conversationId),
+      userId: String(readerId),
+      unread: 0,
+    });
+  }
 }
 
 export async function acknowledgeDelivery(userId) {
-  const user = await User.findById(userId).select('partnerId');
+  const user = await User.findById(userId).select('partnerId').lean();
   if (!user?.partnerId) return;
-  const conversation = await Conversation.findOne({ participants: user._id }).select('_id');
+  const conversation = await Conversation.findOne({ participants: userId }).select('_id').lean();
   if (!conversation) return;
   await publishReceipts(userId, conversation._id, 'delivered');
 }
 
 async function notifyPartner(user, conversation, message) {
-  const partnerId = conversation.participants.find((id) => !id.equals(user._id));
+  const partnerId = conversation.participants.find((id) => String(id) !== String(user._id));
   if (!partnerId || isViewing(partnerId, conversation._id)) return;
 
-  const partner = await User.findById(partnerId).select('pushToken partnerNickname');
+  const partner = await User.findById(partnerId).select('pushToken partnerNickname').lean();
   if (!partner?.pushToken) return;
 
-  const badge = await Message.countDocuments({
-    conversationId: conversation._id,
-    hiddenFor: { $ne: partnerId },
-    senderId: { $ne: partnerId },
-    status: { $ne: 'read' },
-  });
+  const unread =
+    conversation.unread?.get?.(String(partnerId)) ??
+    conversation.unread?.[String(partnerId)] ??
+    null;
+  const badge =
+    unread != null
+      ? Number(unread) || 1
+      : await Message.countDocuments({
+          conversationId: conversation._id,
+          hiddenFor: { $ne: partnerId },
+          senderId: { $ne: partnerId },
+          status: { $ne: 'read' },
+        });
 
   try {
     await sendPush(partner.pushToken, {
@@ -201,7 +213,7 @@ async function notifyPartner(user, conversation, message) {
       },
     });
   } catch (err) {
-    console.warn('Push failed.', err.message);
+    logger.warn({ err: err.message }, 'Push failed');
   }
 }
 
@@ -216,12 +228,16 @@ export function attachSocket(server) {
         return;
       }
       const payload = jwt.verify(token, process.env.JWT_SECRET);
-      const user = await User.findById(payload.sub).select('_id partnerId');
+      const user = await User.findById(payload.sub).select('_id partnerId tokenVersion').lean();
       if (!user) {
         next(new Error('Unauthorized'));
         return;
       }
-      const conversation = await Conversation.findOne({ participants: user._id }).select('_id');
+      if ((user.tokenVersion || 0) !== (payload.tv || 0)) {
+        next(new Error('Unauthorized'));
+        return;
+      }
+      const conversation = await Conversation.findOne({ participants: user._id }).select('_id').lean();
       socket.data.userId = user._id.toString();
       socket.data.partnerId = user.partnerId ? user.partnerId.toString() : '';
       socket.data.conversationId = conversation ? conversation._id.toString() : '';
@@ -242,11 +258,11 @@ export function attachSocket(server) {
 
     if (cameOnline) {
       broadcastPresence(userId, true).catch((err) => {
-        if (!/client was closed/i.test(err.message || '')) console.warn('Presence failed.', err.message);
+        if (!/client was closed/i.test(err.message || '')) logger.warn({ err: err.message }, 'Presence failed');
       });
       if (socket.data.conversationId) {
         publishReceipts(userId, socket.data.conversationId, 'delivered').catch((err) => {
-          console.warn('Delivery receipt failed.', err.message);
+          logger.warn({ err: err.message }, 'Delivery receipt failed');
         });
       }
     }
@@ -268,7 +284,7 @@ export function attachSocket(server) {
             });
           }
           broadcastPresence(userId, false).catch((err) => {
-            if (!/client was closed/i.test(err.message || '')) console.warn('Presence failed.', err.message);
+            if (!/client was closed/i.test(err.message || '')) logger.warn({ err: err.message }, 'Presence failed');
           });
         }, 10000)
       );
@@ -287,7 +303,7 @@ export function attachSocket(server) {
       try {
         await publishReceipts(userId, conversationId, 'read');
       } catch (err) {
-        console.warn('Read receipt failed.', err.message);
+        logger.warn({ err: err.message }, 'Read receipt failed');
       }
     });
 
@@ -308,18 +324,26 @@ export function attachSocket(server) {
       viewing.set(userId, String(conversationId));
       try {
         const ids = await markRead(conversationId, userId, messageId ? [messageId] : undefined);
-        if (!ids.length || !socket.data.partnerId) return;
-        io.to(userRoom(socket.data.partnerId)).emit('message:status', {
+        if (!socket.data.partnerId) return;
+        if (ids.length) {
+          io.to(userRoom(socket.data.partnerId)).emit('message:status', {
+            conversationId: String(conversationId),
+            status: 'read',
+            messageIds: ids,
+          });
+        }
+        io.to(userRoom(socket.data.partnerId)).emit('conversation:unread', {
           conversationId: String(conversationId),
-          status: 'read',
-          messageIds: ids,
+          userId: String(userId),
+          unread: 0,
         });
       } catch (err) {
-        console.warn('Read receipt failed.', err.message);
+        logger.warn({ err: err.message }, 'Read receipt failed');
       }
     });
 
     socket.on('typing', ({ conversationId, active, kind } = {}) => {
+      if (!allow(`typing:${userId}`, { limit: 30, windowMs: 10000 })) return;
       if (!socket.data.partnerId || conversationId !== socket.data.conversationId) return;
       io.to(userRoom(socket.data.partnerId)).emit('typing', {
         conversationId,
@@ -330,6 +354,10 @@ export function attachSocket(server) {
 
     socket.on('message:react', async (payload, ack) => {
       const reply = typeof ack === 'function' ? ack : () => {};
+      if (!allow(`react:${userId}`, { limit: 40, windowMs: 10000 })) {
+        reply({ ok: false, error: 'Slow down.' });
+        return;
+      }
       try {
         const emoji = cleanReaction(payload?.emoji);
         const messageId = payload?.messageId;
@@ -348,23 +376,34 @@ export function attachSocket(server) {
         }
         const mine = message.reactions.find((item) => String(item.userId) === userId);
         if (mine?.emoji === emoji) {
-          message.reactions = message.reactions.filter((item) => String(item.userId) !== userId);
+          await Message.updateOne(
+            { _id: messageId },
+            { $pull: { reactions: { userId: new mongoose.Types.ObjectId(userId) } } }
+          );
         } else if (mine) {
-          mine.emoji = emoji;
+          await Message.updateOne(
+            { _id: messageId, 'reactions.userId': userId },
+            { $set: { 'reactions.$.emoji': emoji } }
+          );
         } else {
-          message.reactions.push({ userId, emoji });
+          await Message.updateOne(
+            { _id: messageId },
+            { $push: { reactions: { userId, emoji } } }
+          );
         }
-        await message.save();
-        const reactions = message.reactions.map((item) => ({ userId: String(item.userId), emoji: item.emoji }));
+        const fresh = await Message.findById(messageId).select('reactions').lean();
+        const reactions = (fresh?.reactions || [])
+          .filter((item) => item?.emoji)
+          .map((item) => ({ userId: String(item.userId), emoji: item.emoji }));
         io.to(convRoom(socket.data.conversationId)).emit('message:react', {
           conversationId: String(socket.data.conversationId),
-          messageId: String(message._id),
+          messageId: String(messageId),
           reactions,
         });
         reply({ ok: true, reactions });
       } catch (err) {
         reply({ ok: false, error: 'Could not react.' });
-        console.warn('React failed.', err.message);
+        logger.warn({ err: err.message }, 'React failed');
       }
     });
 
@@ -384,7 +423,54 @@ export function attachSocket(server) {
         reply({ ok: true, starred });
       } catch (err) {
         reply({ ok: false, error: 'Could not star that message.' });
-        console.warn('Star failed.', err.message);
+        logger.warn({ err: err.message }, 'Star failed');
+      }
+    });
+
+    socket.on('message:pin', async (payload, ack) => {
+      const reply = typeof ack === 'function' ? ack : () => {};
+      try {
+        const messageId = payload?.messageId;
+        if (!mongoose.isValidObjectId(messageId) || payload?.conversationId !== socket.data.conversationId) {
+          reply({ ok: false, error: 'Message not found.' });
+          return;
+        }
+        const pinned = Boolean(payload?.pinned);
+        if (pinned) {
+          await Message.updateMany(
+            { conversationId: socket.data.conversationId, pinned: true },
+            { $set: { pinned: false, pinnedAt: null } }
+          );
+          await Message.updateOne(
+            { _id: messageId, conversationId: socket.data.conversationId },
+            { $set: { pinned: true, pinnedAt: new Date() } }
+          );
+          await Conversation.updateOne(
+            { _id: socket.data.conversationId },
+            { $set: { pinnedMessageId: messageId } }
+          );
+        } else {
+          await Message.updateOne(
+            { _id: messageId, conversationId: socket.data.conversationId },
+            { $set: { pinned: false, pinnedAt: null } }
+          );
+          await Conversation.updateOne(
+            { _id: socket.data.conversationId, pinnedMessageId: messageId },
+            { $set: { pinnedMessageId: null } }
+          );
+        }
+        const message = await Message.findById(messageId).lean();
+        const body = message ? publicMessage(message) : null;
+        io.to(convRoom(socket.data.conversationId)).emit('message:pin', {
+          conversationId: String(socket.data.conversationId),
+          messageId: String(messageId),
+          pinned,
+          message: body,
+        });
+        reply({ ok: true, pinned, message: body });
+      } catch (err) {
+        reply({ ok: false, error: 'Could not pin that message.' });
+        logger.warn({ err: err.message }, 'Pin failed');
       }
     });
 
@@ -393,17 +479,15 @@ export function attachSocket(server) {
     socket.on('message:edit', async (payload, ack) => {
       const reply = typeof ack === 'function' ? ack : () => {};
       try {
-        const messageId = payload?.messageId;
-        const text = String(payload?.text || '').trim();
-        if (!mongoose.isValidObjectId(messageId) || payload?.conversationId !== socket.data.conversationId) {
-          reply({ ok: false, error: 'Message not found.' });
+        const checked = assertEditPayload(payload, socket.data.conversationId);
+        if (!checked.ok) {
+          reply({ ok: false, error: checked.error });
           return;
         }
-        if (!text || text.length > 4000) {
-          reply({ ok: false, error: 'Write a message to save the edit.' });
-          return;
-        }
-        const message = await Message.findOne({ _id: messageId, conversationId: socket.data.conversationId });
+        const message = await Message.findOne({
+          _id: checked.messageId,
+          conversationId: socket.data.conversationId,
+        });
         if (!message || String(message.senderId) !== String(userId) || message.type !== 'text' || message.deleted) {
           reply({ ok: false, error: 'You can only edit your own text.' });
           return;
@@ -412,42 +496,48 @@ export function attachSocket(server) {
           reply({ ok: false, error: 'This message can no longer be edited.' });
           return;
         }
-        message.text = text;
-        message.edited = true;
-        await message.save();
-        const conversation = await Conversation.findById(socket.data.conversationId);
-        if (conversation?.lastMessage && new Date(conversation.lastMessage.createdAt).getTime() === new Date(message.createdAt).getTime()) {
-          conversation.lastMessage.text = text;
-          await conversation.save();
-        }
+        await Message.updateOne(
+          { _id: message._id },
+          { $set: { text: checked.text, edited: true } }
+        );
+        await Conversation.updateOne(
+          {
+            _id: socket.data.conversationId,
+            'lastMessage.createdAt': message.createdAt,
+          },
+          { $set: { 'lastMessage.text': checked.text } }
+        );
         io.to(convRoom(socket.data.conversationId)).emit('message:edited', {
           conversationId: String(socket.data.conversationId),
           messageId: String(message._id),
-          text,
+          text: checked.text,
         });
-        reply({ ok: true, text });
+        reply({ ok: true, text: checked.text });
       } catch (err) {
         reply({ ok: false, error: 'Could not edit that message.' });
-        console.warn('Edit failed.', err.message);
+        logger.warn({ err: err.message }, 'Edit failed');
       }
     });
 
     socket.on('message:hide', async (payload, ack) => {
       const reply = typeof ack === 'function' ? ack : () => {};
       try {
-        const messageId = payload?.messageId;
-        if (!mongoose.isValidObjectId(messageId) || payload?.conversationId !== socket.data.conversationId) {
+        const idCheck = assertObjectId(payload?.messageId, 'Message');
+        if (!idCheck.ok || payload?.conversationId !== socket.data.conversationId) {
           reply({ ok: false, error: 'Message not found.' });
           return;
         }
-        const message = await Message.findOne({ _id: messageId, conversationId: socket.data.conversationId });
+        const message = await Message.findOne({
+          _id: idCheck.value,
+          conversationId: socket.data.conversationId,
+        }).lean();
         if (!message) {
           reply({ ok: false, error: 'Message not found.' });
           return;
         }
         const mine = String(message.senderId) === String(userId);
         await Message.updateOne(
-          { _id: messageId, conversationId: socket.data.conversationId },
+          { _id: idCheck.value, conversationId: socket.data.conversationId },
           {
             ...(mine ? { $set: { removedBySender: true } } : {}),
             $addToSet: { hiddenFor: userId },
@@ -456,21 +546,32 @@ export function attachSocket(server) {
         if (mine) {
           io.to(convRoom(socket.data.conversationId)).emit('message:deleted', {
             conversationId: String(socket.data.conversationId),
-            messageId: String(messageId),
+            messageId: String(idCheck.value),
             userId: String(userId),
           });
         }
         reply({ ok: true });
       } catch (err) {
         reply({ ok: false, error: 'Could not delete that message.' });
-        console.warn('Hide failed.', err.message);
+        logger.warn({ err: err.message }, 'Hide failed');
       }
     });
 
     socket.on('message:send', async (payload, ack) => {
       const reply = typeof ack === 'function' ? ack : () => {};
+      if (!allow(`send:${userId}`, { limit: 40, windowMs: 10000 })) {
+        reply({ ok: false, error: 'Slow down.' });
+        return;
+      }
       try {
-        const user = await User.findById(userId);
+        const checked = assertSendPayload(payload, socket.data.conversationId);
+        if (!checked.ok) {
+          reply({ ok: false, error: checked.error });
+          return;
+        }
+        const user = await User.findById(userId).select(
+          '_id userId displayName partnerId partnerNickname pushToken'
+        );
         if (!user) {
           reply({ ok: false, error: 'Log in again.' });
           return;
@@ -486,12 +587,33 @@ export function attachSocket(server) {
         const body = publicMessage(message);
         const clientId = typeof payload?.clientId === 'string' ? payload.clientId : '';
         const packet = { message: body, clientId };
-        // Send to the chat room and each user room so a flaky socket still gets the event.
-        server.to(convRoom(conversation._id)).emit('message:new', packet);
-        server.to(userRoom(user._id)).emit('message:new', packet);
-        if (partnerId) server.to(userRoom(partnerId)).emit('message:new', packet);
+        const rooms = new Set([convRoom(conversation._id), userRoom(user._id)]);
+        if (partnerId) rooms.add(userRoom(partnerId));
+        for (const room of rooms) {
+          server.to(room).emit('message:new', packet);
+        }
+        if (partnerId) {
+          const unread =
+            conversation.unread?.get?.(String(partnerId)) ??
+            (conversation.unread?.[String(partnerId)] != null
+              ? Number(conversation.unread[String(partnerId)]) + 1
+              : 1);
+          server.to(userRoom(partnerId)).emit('conversation:unread', {
+            conversationId: String(conversation._id),
+            userId: String(partnerId),
+            unread: Number.isFinite(unread) ? unread : 1,
+            lastMessage: {
+              type: body.type,
+              text: previewText(message),
+              senderId: body.senderId,
+              createdAt: body.createdAt,
+            },
+          });
+        }
         reply({ ok: true, message: body });
-        await notifyPartner(user, conversation, message);
+        setImmediate(() => {
+          notifyPartner(user, conversation, message).catch(() => {});
+        });
       } catch (err) {
         const message = err instanceof HttpError ? err.message : 'Could not send.';
         reply({ ok: false, error: message });

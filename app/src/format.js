@@ -58,5 +58,8 @@ export function previewLabel(message) {
   if (!message) return '';
   if (message.type === 'image') return 'Photo';
   if (message.type === 'voice') return 'Voice message';
+  if (message.type === 'gif') return 'GIF';
+  if (message.type === 'sticker') return message.text ? `Sticker ${message.text}` : 'Sticker';
+  if (message.type === 'system') return message.text || '';
   return message.text || '';
 }

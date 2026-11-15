@@ -2,10 +2,20 @@ import jwt from 'jsonwebtoken';
 import { User } from '../models/User.js';
 import { HttpError } from '../errors.js';
 
+const USER_SELECT =
+  '_id userId displayName photoUrl partnerNickname partnerId pushToken lastSeenAt tokenVersion mood moodEmoji publicKey e2eeEnabled';
+
 export function signToken(user) {
   const secret = process.env.JWT_SECRET;
   if (!secret) throw new HttpError(500, 'Server auth is not configured.');
-  return jwt.sign({ sub: user._id.toString() }, secret, { expiresIn: '30d' });
+  return jwt.sign(
+    {
+      sub: user._id.toString(),
+      tv: user.tokenVersion || 0,
+    },
+    secret,
+    { expiresIn: '30d' }
+  );
 }
 
 export async function requireAuth(req, _res, next) {
@@ -14,8 +24,11 @@ export async function requireAuth(req, _res, next) {
     const token = header.startsWith('Bearer ') ? header.slice(7) : '';
     if (!token) throw new HttpError(401, 'Log in again.');
     const payload = jwt.verify(token, process.env.JWT_SECRET);
-    const user = await User.findById(payload.sub);
+    const user = await User.findById(payload.sub).select(USER_SELECT);
     if (!user) throw new HttpError(401, 'Log in again.');
+    if ((user.tokenVersion || 0) !== (payload.tv || 0)) {
+      throw new HttpError(401, 'Log in again.');
+    }
     req.user = user;
     next();
   } catch (err) {
@@ -26,3 +39,5 @@ export async function requireAuth(req, _res, next) {
     next(new HttpError(401, 'Log in again.'));
   }
 }
+
+export { USER_SELECT };

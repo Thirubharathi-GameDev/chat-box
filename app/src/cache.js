@@ -1,11 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Directory, File, Paths } from 'expo-file-system';
+import { loadMessagesAroundDb, loadMessagesDb, searchMessagesDb, upsertMessagesDb, withTs } from './db';
 
 const LIMIT = 5000;
-
-function messageKey(userId, conversationId) {
-  return `chatbox.messages.${userId}.${conversationId}`;
-}
 
 function conversationKey(userId) {
   return `chatbox.conversation.${userId}`;
@@ -30,7 +27,7 @@ function mediaDir() {
 }
 
 export function displayUri(message) {
-  return message?.localPath || message?.mediaUrl || '';
+  return message?.localPath || message?.thumbUrl || message?.mediaUrl || '';
 }
 
 export function localMediaUri(message) {
@@ -38,47 +35,60 @@ export function localMediaUri(message) {
   return candidates.find((value) => value && !/^https?:/i.test(value)) || '';
 }
 
+function slimMessage(message) {
+  const next = withTs(message);
+  return {
+    id: next.id,
+    clientId: next.clientId,
+    conversationId: next.conversationId,
+    senderId: next.senderId,
+    type: next.type,
+    text: next.text || '',
+    mediaUrl: next.mediaUrl || '',
+    thumbUrl: next.thumbUrl || '',
+    localPath: next.localPath || '',
+    durationMs: next.durationMs || 0,
+    waveform: Array.isArray(next.waveform) ? next.waveform : [],
+    transcript: next.transcript || '',
+    status: next.status || 'sent',
+    replyTo: next.replyTo || null,
+    linkPreview: next.linkPreview || null,
+    reactions: Array.isArray(next.reactions) ? next.reactions : [],
+    starred: Boolean(next.starred),
+    pinned: Boolean(next.pinned),
+    createdAt: next.createdAt,
+    ts: next.ts,
+    pending: Boolean(next.pending),
+    waiting: Boolean(next.waiting),
+    failed: Boolean(next.failed),
+    edited: Boolean(next.edited),
+    deleted: Boolean(next.deleted),
+    removedForSender: Boolean(next.removedForSender),
+    encrypted: Boolean(next.encrypted),
+    ciphertext: next.ciphertext || '',
+    local: next.local || null,
+  };
+}
+
 export async function loadMessages(userId, conversationId) {
+  const fromDb = await loadMessagesDb(userId, conversationId, { limit: 200 });
+  if (fromDb.length) return fromDb.map(slimMessage);
   try {
-    const raw = await AsyncStorage.getItem(messageKey(userId, conversationId));
+    const raw = await AsyncStorage.getItem(`chatbox.messages.${userId}.${conversationId}`);
     const parsed = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(parsed)) return [];
-    return parsed.map((message) => {
-      if (!message.id && message.local && !message.failed) {
-        return { ...message, waiting: true, pending: true, failed: false };
+    if (!Array.isArray(parsed) || !parsed.length) return [];
+    const migrated = parsed.map((message) => {
+      const base = withTs(message);
+      if (!base.id && base.local && !base.failed) {
+        return slimMessage({ ...base, waiting: true, pending: true, failed: false });
       }
-      return message;
+      return slimMessage(base);
     });
+    await upsertMessagesDb(userId, conversationId, migrated);
+    return migrated;
   } catch {
     return [];
   }
-}
-
-function slimMessage(message) {
-  return {
-    id: message.id,
-    clientId: message.clientId,
-    conversationId: message.conversationId,
-    senderId: message.senderId,
-    type: message.type,
-    text: message.text || '',
-    mediaUrl: message.mediaUrl || '',
-    localPath: message.localPath || '',
-    durationMs: message.durationMs || 0,
-    waveform: Array.isArray(message.waveform) ? message.waveform : [],
-    status: message.status || 'sent',
-    replyTo: message.replyTo || null,
-    reactions: Array.isArray(message.reactions) ? message.reactions : [],
-    starred: Boolean(message.starred),
-    createdAt: message.createdAt,
-    pending: Boolean(message.pending),
-    waiting: Boolean(message.waiting),
-    failed: Boolean(message.failed),
-    edited: Boolean(message.edited),
-    deleted: Boolean(message.deleted),
-    removedForSender: Boolean(message.removedForSender),
-    local: message.local || null,
-  };
 }
 
 export async function saveMessages(userId, conversationId, messages) {
@@ -90,12 +100,21 @@ export async function saveMessages(userId, conversationId, messages) {
       byKey.set(key, slimMessage(message));
     });
     const slim = [...byKey.values()]
-      .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))
+      .sort((a, b) => (a.ts || 0) - (b.ts || 0))
       .slice(-LIMIT);
-    await AsyncStorage.setItem(messageKey(userId, conversationId), JSON.stringify(slim));
+    await upsertMessagesDb(userId, conversationId, slim);
   } catch {
     // The chat still works from memory if the phone is out of space.
   }
+}
+
+export async function searchCachedMessages(userId, conversationId, query) {
+  return searchMessagesDb(userId, conversationId, query);
+}
+
+export async function loadMessagesAround(userId, conversationId, messageId, options) {
+  const rows = await loadMessagesAroundDb(userId, conversationId, messageId, options);
+  return rows.map(slimMessage);
 }
 
 export function mergeWithLocal(cached, incoming) {
@@ -105,10 +124,11 @@ export function mergeWithLocal(cached, incoming) {
 
   function remember(message) {
     if (!message) return;
-    if (message.id) byId.set(message.id, message);
-    if (message.clientId) byClient.set(message.clientId, message);
-    const key = message.id || message.clientId;
-    if (key && message.localPath) locals.set(key, message.localPath);
+    const next = withTs(message);
+    if (next.id) byId.set(next.id, next);
+    if (next.clientId) byClient.set(next.clientId, next);
+    const key = next.id || next.clientId;
+    if (key && next.localPath) locals.set(key, next.localPath);
   }
 
   (cached || []).forEach(remember);
@@ -144,7 +164,7 @@ export function mergeWithLocal(cached, incoming) {
     merged.push(message);
   });
 
-  return merged.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  return merged.sort((a, b) => (a.ts || 0) - (b.ts || 0));
 }
 
 export async function loadConversation(userId) {
@@ -215,7 +235,7 @@ export async function saveConversation(userId, conversation) {
 
 export async function persistMedia(sourceUri, id, type) {
   if (!sourceUri || !id) return '';
-  if (type === 'image') return '';
+  if (type === 'image' || type === 'gif') return '';
   const ext = type === 'voice' ? 'm4a' : 'jpg';
   const dest = new File(mediaDir(), `${id}.${ext}`);
   if (dest.exists) return dest.uri;
@@ -264,23 +284,47 @@ export function applyMarks(messages, marks) {
   return messages
     .filter((message) => !message.id || !hidden.has(message.id))
     .map((message) => {
-      if (!message.id) return { ...message, reactions: message.reactions || [] };
+      if (!message.id) return { ...withTs(message), reactions: message.reactions || [] };
       let nextStar = Boolean(message.starred);
       if (starred.has(message.id)) nextStar = true;
       if (unstarred.has(message.id)) nextStar = false;
-      return { ...message, starred: nextStar, reactions: Array.isArray(message.reactions) ? message.reactions : [] };
+      return {
+        ...withTs(message),
+        starred: nextStar,
+        reactions: Array.isArray(message.reactions) ? message.reactions : [],
+      };
     });
 }
 
-export async function warmMedia(messages) {
-  const next = [];
-  for (const message of messages) {
-    if (message.type !== 'voice' || message.localPath || !message.mediaUrl || !message.id) {
-      next.push(message);
-      continue;
-    }
-    const localPath = await persistMedia(message.mediaUrl, message.id, 'voice');
-    next.push(localPath ? { ...message, localPath } : message);
+const warmQueue = { running: 0, pending: [] };
+const WARM_CONCURRENCY = 3;
+
+async function warmOne(message) {
+  if (message.type !== 'voice' || message.localPath || !message.mediaUrl || !message.id) {
+    return message;
   }
-  return next;
+  const localPath = await persistMedia(message.mediaUrl, message.id, 'voice');
+  return localPath ? { ...message, localPath } : message;
 }
+
+export async function warmMedia(messages, { recentOnly = 30 } = {}) {
+  const list = [...messages];
+  const targets = list
+    .filter((message) => message.type === 'voice' && !message.localPath && message.mediaUrl && message.id)
+    .slice(-recentOnly);
+
+  const results = new Map();
+  await Promise.all(
+    Array.from({ length: Math.min(WARM_CONCURRENCY, targets.length) }, async () => {
+      while (targets.length) {
+        const message = targets.shift();
+        const warmed = await warmOne(message);
+        results.set(message.id || message.clientId, warmed);
+      }
+    })
+  );
+
+  return list.map((message) => results.get(message.id || message.clientId) || message);
+}
+
+export { withTs };

@@ -10,6 +10,11 @@ const userSchema = new mongoose.Schema(
     partnerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     pushToken: { type: String, default: '' },
     lastSeenAt: { type: Date, default: null },
+    tokenVersion: { type: Number, default: 0 },
+    mood: { type: String, default: '' },
+    moodEmoji: { type: String, default: '' },
+    publicKey: { type: String, default: '' },
+    e2eeEnabled: { type: Boolean, default: false },
   },
   { timestamps: true }
 );

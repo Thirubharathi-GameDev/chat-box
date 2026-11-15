@@ -1,3 +1,4 @@
+import { Conversation } from '../models/Conversation.js';
 import { Message } from '../models/Message.js';
 
 const unread = {
@@ -5,7 +6,7 @@ const unread = {
 };
 
 async function idsFor(filter) {
-  const docs = await Message.find(filter).select('_id');
+  const docs = await Message.find(filter).select('_id').lean();
   return docs.map((doc) => doc._id);
 }
 
@@ -31,10 +32,17 @@ export async function markRead(conversationId, readerId, onlyIds) {
   };
   if (onlyIds?.length) filter._id = { $in: onlyIds };
   const ids = await idsFor(filter);
-  if (!ids.length) return [];
-  await Message.updateMany(
-    { _id: { $in: ids }, ...unread },
-    { $set: { status: 'read' } }
+  if (!ids.length) {
+    await Conversation.updateOne(
+      { _id: conversationId },
+      { $set: { [`unread.${String(readerId)}`]: 0 } }
+    );
+    return [];
+  }
+  await Message.updateMany({ _id: { $in: ids }, ...unread }, { $set: { status: 'read' } });
+  await Conversation.updateOne(
+    { _id: conversationId },
+    { $set: { [`unread.${String(readerId)}`]: 0 } }
   );
   return ids.map((id) => id.toString());
 }

@@ -1,26 +1,59 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import * as Clipboard from 'expo-clipboard';
+import * as Haptics from 'expo-haptics';
 import * as ImagePicker from 'expo-image-picker';
 import * as Notifications from 'expo-notifications';
+import * as Sharing from 'expo-sharing';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, AppState, FlatList, Image, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Alert, AppState, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { api, uploadMedia } from '../api';
-import { applyMarks, displayUri, loadMarks, loadMessages, localMediaUri, mergeWithLocal, persistMedia, saveMarks, saveMessages, warmMedia } from '../cache';
+import { api, isOfflineError, prefetchMediaSign, uploadMedia } from '../api';
+import {
+  applyMarks,
+  displayUri,
+  loadMarks,
+  loadMessages,
+  loadMessagesAround,
+  localMediaUri,
+  mergeWithLocal,
+  persistMedia,
+  saveMarks,
+  saveMessages,
+  warmMedia,
+  withTs,
+} from '../cache';
+import {
+  OUTBOX_MAX_ATTEMPTS,
+  enqueueOutbox,
+  loadOutbox,
+  outboxBackoffMs,
+  outboxReady,
+  removeOutboxItem,
+  updateOutboxItem,
+} from '../outbox';
 import { useAuth } from '../auth/AuthContext';
 import { Avatar } from '../components/Avatar';
 import { Composer } from '../components/Composer';
+import { GifPicker } from '../components/GifPicker';
+import { MediaViewer } from '../components/MediaViewer';
 import { MessageActions } from '../components/MessageActions';
 import { Header } from '../components/Header';
 import { MessageBubble } from '../components/MessageBubble';
+import { OfflineBanner } from '../components/OfflineBanner';
+import { ChatSkeleton } from '../components/Skeleton';
+import { TypingBubble } from '../components/TypingBubble';
 import { dayLabel, durationLabel, partnerTitle, presenceLabel, previewLabel } from '../format';
 import { speakerOn, toggleSpeaker } from '../speaker';
 import { useChat } from '../state/ChatContext';
 import { font, useColors } from '../theme';
+import { useToast } from '../toast';
 import { KeyboardScreen } from '../useKeyboardInset';
 import { setAppBadge, setOpenConversation } from '../notifications';
-import { createVoiceController } from '../voicePlayback';
+import { decryptText, encryptText, loadOrCreateKeyPair } from '../e2ee';
+import { useChatFeed } from '../hooks/useChatList';
+import { createVoiceController, nextPlaybackRate, stopAllVoicePlayback } from '../voicePlayback';
+import { loadPlayedVoice, markVoicePlayed } from '../voicePlayed';
 
 function clientId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -41,15 +74,11 @@ function patchVoiceReply(message, all) {
 
 const STATUS_RANK = { sent: 1, delivered: 2, read: 3 };
 
-function dayKey(iso) {
-  const date = new Date(iso);
-  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
-}
-
 export function ChatScreen({ navigation, route }) {
   const insets = useSafeAreaInsets();
   const { token, user } = useAuth();
   const colors = useColors();
+  const toast = useToast();
   const { socket, connected, conversation, partnerActivity, draft, setDraft, refreshConversation, setConversation } = useChat();
   const [messages, setMessages] = useState([]);
   const [hasMore, setHasMore] = useState(false);
@@ -58,7 +87,14 @@ export function ChatScreen({ navigation, route }) {
   const [pausedId, setPausedId] = useState(null);
   const [voiceBusy, setVoiceBusy] = useState({});
   const [playProgress, setPlayProgress] = useState(0);
+  const [playbackRate, setPlaybackRate] = useState(1);
   const [viewer, setViewer] = useState(null);
+  const [gifOpen, setGifOpen] = useState(false);
+  const [pickerTab, setPickerTab] = useState('stickers');
+  const [playedVoice, setPlayedVoice] = useState(() => new Set());
+  const playedVoiceRef = useRef(playedVoice);
+  playedVoiceRef.current = playedVoice;
+  const [unreadSnap, setUnreadSnap] = useState(0);
   const [replying, setReplying] = useState(null);
   const replyingRef = useRef(null);
   replyingRef.current = replying;
@@ -84,6 +120,9 @@ export function ChatScreen({ navigation, route }) {
   const draftText = useRef(draft.text || '');
   const draftApplied = useRef(false);
   const seededFocus = useRef('');
+  const focusTries = useRef(0);
+  const focusLoading = useRef(false);
+  const [focusTarget, setFocusTarget] = useState(null);
 
   const conversationId = conversation?.id;
   messagesRef.current = messages;
@@ -134,6 +173,16 @@ export function ChatScreen({ navigation, route }) {
   }, [keepStatus]);
 
   useEffect(() => {
+    loadPlayedVoice().then(setPlayedVoice).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!conversationId) return;
+    const unread = Number(conversation?.stats?.unread || 0);
+    setUnreadSnap(unread > 0 ? unread : 0);
+  }, [conversationId]);
+
+  useEffect(() => {
     if (!conversationId || !user?.id) return undefined;
     let cancel = false;
     allowOlder.current = false;
@@ -154,7 +203,11 @@ export function ChatScreen({ navigation, route }) {
           loadMarks(user.id, conversationId),
         ]);
         marksRef.current = marks;
-        const merged = applyMarks(mergeWithLocal(cached, data.messages), marks);
+        const decrypted = [];
+        for (const item of data.messages) {
+          decrypted.push(await maybeDecrypt(item));
+        }
+        const merged = applyMarks(mergeWithLocal(cached, decrypted), marks);
         setMessages(merged);
         setHasMore(data.hasMore);
         await saveMessages(user.id, conversationId, merged);
@@ -183,16 +236,11 @@ export function ChatScreen({ navigation, route }) {
   }, [conversationId, token, user?.id]);
 
   useEffect(() => {
-    const seed = route.params?.seedMessage;
-    const focusId = route.params?.focusId || seed?.id;
-    if (!seed?.id || !focusId || seededFocus.current === focusId) return;
+    const focusId = route.params?.focusId || route.params?.seedMessage?.id;
+    if (!focusId || seededFocus.current === focusId) return;
     seededFocus.current = focusId;
-    setMessages((prev) => {
-      if (prev.some((item) => item.id === seed.id)) return prev;
-      return [...prev, { ...seed, pending: false, waiting: false, failed: false }].sort(
-        (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
-      );
-    });
+    focusTries.current = 0;
+    setFocusTarget({ id: focusId, n: Date.now() });
   }, [route.params?.focusId, route.params?.seedMessage]);
 
   const pullLatest = useRef(async () => {});
@@ -217,14 +265,34 @@ export function ChatScreen({ navigation, route }) {
     }
   };
 
+  async function maybeDecrypt(message) {
+    if (!message?.encrypted || !message.ciphertext) return withTs(message);
+    try {
+      const keys = await loadOrCreateKeyPair();
+      const theirKey = conversation?.partner?.publicKey || '';
+      if (!theirKey) return withTs(message);
+      const text = decryptText(message.ciphertext, theirKey, keys.secretKey);
+      return withTs({ ...message, text: text || message.text });
+    } catch {
+      return withTs(message);
+    }
+  }
+
   useEffect(() => {
     if (!socket) return undefined;
     const onMessage = ({ message, clientId: pendingId }) => {
       if (message.conversationId !== conversationId) return;
-      upsert(message, pendingId);
-      if (focused.current && message.senderId !== user.id && message.id) {
-        socket.emit('message:read', { conversationId, messageId: message.id });
-      }
+      maybeDecrypt(message).then((next) => {
+        upsert(next, pendingId);
+        if (next.type === 'voice' && next.mediaUrl && next.id && !localMediaUri(next)) {
+          warmMedia([next], { recentOnly: 1 }).then(([warmed]) => {
+            if (warmed?.localPath) upsert(warmed, pendingId || warmed.clientId);
+          });
+        }
+        if (focused.current && next.senderId !== user.id && next.id) {
+          socket.emit('message:read', { conversationId, messageId: next.id });
+        }
+      });
     };
     const onStatus = ({ conversationId: id, status, messageIds }) => {
       if (id !== conversationId || !Array.isArray(messageIds)) return;
@@ -245,6 +313,23 @@ export function ChatScreen({ navigation, route }) {
       if (id !== conversationId || !messageId) return;
       setMessages((prev) => prev.map((item) => (item.id === messageId ? { ...item, reactions: reactions || [] } : item)));
     };
+    const onPin = ({ conversationId: id, messageId, pinned, message }) => {
+      if (id !== conversationId) return;
+      setMessages((prev) =>
+        prev.map((item) =>
+          item.id === messageId ? { ...item, pinned } : pinned ? { ...item, pinned: false } : item
+        )
+      );
+      setConversation((current) =>
+        current
+          ? {
+              ...current,
+              pinnedMessageId: pinned ? messageId : null,
+              pinnedMessage: pinned ? message : null,
+            }
+          : current
+      );
+    };
     const onDeleted = ({ conversationId: id, messageId, userId: actorId }) => {
       if (id !== conversationId || !messageId) return;
       if (actorId === user.id) {
@@ -263,6 +348,7 @@ export function ChatScreen({ navigation, route }) {
     };
     socket.on('message:deleted', onDeleted);
     socket.on('message:edited', onEdited);
+    socket.on('message:pin', onPin);
     socket.on('message:react', onReact);
     return () => {
       socket.off('message:new', onMessage);
@@ -270,6 +356,7 @@ export function ChatScreen({ navigation, route }) {
       socket.off('message:react', onReact);
       socket.off('message:deleted', onDeleted);
       socket.off('message:edited', onEdited);
+      socket.off('message:pin', onPin);
     };
   }, [socket, conversationId, upsert, user.id]);
 
@@ -312,6 +399,7 @@ export function ChatScreen({ navigation, route }) {
       return () => {
         focused.current = false;
         setOpenConversation('');
+        setUnreadSnap(0);
         clearInterval(syncTimer);
         socket?.off('connect', onConnect);
         appState.remove();
@@ -358,6 +446,7 @@ export function ChatScreen({ navigation, route }) {
       setPausedId(null);
       setPlayProgress(0);
       playPosition.current = 0;
+      prefetchMediaSign(token, 'voice');
     }
     if (!socket || !conversationId) return;
     clearTimeout(typingTimer.current);
@@ -436,19 +525,8 @@ export function ChatScreen({ navigation, route }) {
     return undefined;
   }, [connected, messages]);
 
-  const feed = useMemo(() => {
-    const items = [];
-    let lastDay = '';
-    messages.forEach((message) => {
-      const key = dayKey(message.createdAt);
-      if (key !== lastDay) {
-        items.push({ kind: 'day', key: `day-${key}`, label: dayLabel(message.createdAt) });
-        lastDay = key;
-      }
-      items.push({ kind: 'message', key: message.id || message.clientId, message });
-    });
-    return items.reverse();
-  }, [messages]);
+  const feed = useChatFeed(messages, { unreadCount: unreadSnap });
+  const highlightQuery = route.params?.highlightQuery || '';
 
   async function loadOlder() {
     if (!allowOlder.current || !hasMore || loadingOlder.current || messages.length === 0) return;
@@ -459,16 +537,21 @@ export function ChatScreen({ navigation, route }) {
         `/api/conversation/${conversationId}/messages?limit=50&before=${encodeURIComponent(oldest)}`,
         { token }
       );
-      const older = applyMarks(
-        data.messages.filter((item) => !messages.some((current) => current.id === item.id)),
-        marksRef.current
-      );
-      const warmed = await warmMedia(older);
-      setMessages((prev) => {
-        const ids = new Set(prev.map((item) => item.id));
-        return [...warmed.filter((item) => !ids.has(item.id)), ...prev];
-      });
+      const older = [];
+      for (const item of data.messages) {
+        if (messages.some((current) => current.id === item.id)) continue;
+        older.push(await maybeDecrypt(item));
+      }
+      const marked = applyMarks(older, marksRef.current);
+      const warmed = await warmMedia(marked);
+      const existing = messagesRef.current;
+      const ids = new Set(existing.map((item) => item.id));
+      const merged = [...warmed.filter((item) => !ids.has(item.id)), ...existing];
+      setMessages(merged);
       setHasMore(data.hasMore);
+      if (user?.id && conversationId) {
+        await saveMessages(user.id, conversationId, merged);
+      }
     } catch {
       // Keep the messages already on screen.
     } finally {
@@ -476,13 +559,63 @@ export function ChatScreen({ navigation, route }) {
     }
   }
 
-  const focusTries = useRef(0);
-  const [focusTarget, setFocusTarget] = useState(null);
-
   function focusMessage(id) {
     if (!id) return;
     focusTries.current = 0;
     setFocusTarget({ id, n: Date.now() });
+  }
+
+  function clearFocusParams() {
+    if (route.params?.focusId || route.params?.seedMessage || route.params?.highlightQuery) {
+      navigation.setParams({ focusId: undefined, seedMessage: undefined, highlightQuery: undefined });
+    }
+  }
+
+  async function ensureFocusLoaded(focusId) {
+    if (!focusId || !user?.id || !conversationId) return false;
+    if (messagesRef.current.some((item) => item.id === focusId)) return true;
+
+    const localAround = await loadMessagesAround(user.id, conversationId, focusId, { radius: 40 });
+    if (localAround.some((item) => item.id === focusId)) {
+      const marks = marksRef.current;
+      const merged = applyMarks(mergeWithLocal(messagesRef.current, localAround), marks);
+      setMessages(merged);
+      await saveMessages(user.id, conversationId, merged);
+      return true;
+    }
+
+    const seed = route.params?.seedMessage;
+    try {
+      const data = await api(
+        `/api/conversation/${conversationId}/messages?around=${encodeURIComponent(focusId)}&limit=80`,
+        { token }
+      );
+      const decrypted = [];
+      for (const item of data.messages || []) {
+        decrypted.push(await maybeDecrypt(item));
+      }
+      if (seed?.id === focusId && !decrypted.some((item) => item.id === focusId)) {
+        decrypted.push(withTs({ ...seed, pending: false, waiting: false, failed: false }));
+      }
+      const marks = marksRef.current;
+      const merged = applyMarks(mergeWithLocal(messagesRef.current, decrypted), marks);
+      const warmed = await warmMedia(merged, { recentOnly: 20 });
+      setMessages(warmed);
+      setHasMore(Boolean(data.hasMore));
+      await saveMessages(user.id, conversationId, warmed);
+      return warmed.some((item) => item.id === focusId);
+    } catch {
+      if (seed?.id === focusId) {
+        setMessages((prev) => {
+          if (prev.some((item) => item.id === seed.id)) return prev;
+          return [...prev, withTs({ ...seed, pending: false, waiting: false, failed: false })].sort(
+            (a, b) => (a.ts || 0) - (b.ts || 0)
+          );
+        });
+        return true;
+      }
+      return false;
+    }
   }
 
   useEffect(() => {
@@ -492,31 +625,49 @@ export function ChatScreen({ navigation, route }) {
       return undefined;
     }
     if (loading) return undefined;
+
     const index = feed.findIndex((item) => item.kind === 'message' && item.message.id === focusId);
     if (index >= 0) {
       const id = focusId;
       setHighlightId(id);
-      setTimeout(() => {
-        listRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.5 });
-      }, 220);
+      requestAnimationFrame(() => {
+        setTimeout(() => {
+          try {
+            listRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.45 });
+          } catch {
+            listRef.current?.scrollToOffset?.({ offset: 0, animated: true });
+          }
+        }, 160);
+      });
       setTimeout(() => setHighlightId((current) => (current === id ? null : current)), 1800);
       setFocusTarget(null);
-      if (route.params?.focusId || route.params?.seedMessage) {
-        navigation.setParams({ focusId: undefined, seedMessage: undefined });
-      }
+      clearFocusParams();
       return undefined;
     }
-    if (hasMore && focusTries.current < 8) {
-      focusTries.current += 1;
-      loadOlder();
+
+    if (focusLoading.current) return undefined;
+    if (focusTries.current >= 3) {
+      setFocusTarget(null);
+      clearFocusParams();
       return undefined;
     }
-    setFocusTarget(null);
-    if (route.params?.focusId || route.params?.seedMessage) {
-      navigation.setParams({ focusId: undefined, seedMessage: undefined });
-    }
+
+    focusTries.current += 1;
+    focusLoading.current = true;
+    ensureFocusLoaded(focusId)
+      .then((ok) => {
+        if (!ok) {
+          setFocusTarget(null);
+          clearFocusParams();
+          return;
+        }
+        setFocusTarget({ id: focusId, n: Date.now() });
+      })
+      .finally(() => {
+        focusLoading.current = false;
+      });
     return undefined;
-  }, [focusTarget, route.params?.focusId, loading, feed, hasMore, navigation]);
+  }, [focusTarget, route.params?.focusId, loading, feed, navigation]);
 
   const onViewableItemsChanged = useRef(({ viewableItems }) => {
     const visible = viewableItems.filter((item) => item?.item?.kind === 'message');
@@ -536,6 +687,17 @@ export function ChatScreen({ navigation, route }) {
   function jumpToLatest() {
     listRef.current?.scrollToOffset({ offset: 0, animated: true });
     setShowJump(false);
+    setUnreadSnap(0);
+  }
+
+  function openStickers() {
+    setPickerTab('stickers');
+    setGifOpen(true);
+  }
+
+  function openGifs() {
+    setPickerTab('gifs');
+    setGifOpen(true);
   }
 
   function markFailed(pendingId, local) {
@@ -552,9 +714,17 @@ export function ChatScreen({ navigation, route }) {
     );
   }
 
+  function markPending(pendingId, local) {
+    setMessages((prev) =>
+      prev.map((item) =>
+        item.clientId === pendingId ? { ...item, pending: true, waiting: false, failed: false, local } : item
+      )
+    );
+  }
+
   function isOffline(err) {
     if (!socket?.connected) return true;
-    return /reach the server|network|failed to fetch|not connected|offline|timeout|internet/i.test(String(err?.message || ''));
+    return isOfflineError(err) || /not connected/i.test(String(err?.message || ''));
   }
 
   async function emitMessage(payload) {
@@ -596,25 +766,16 @@ export function ChatScreen({ navigation, route }) {
     keepDraft(draftText.current, next);
   }
 
-  async function sendPayload(local, pendingId = clientId(), { quiet = false } = {}) {
-    if (sendingIds.current.has(pendingId)) return 'busy';
-    sendingIds.current.add(pendingId);
-    if (local.type === 'text') {
-      local = { ...local, text: String(local.text || '') };
-    }
-    if (local.type === 'voice' && local.uri && !/^https?:/i.test(local.uri)) {
-      const saved = await persistMedia(local.uri, pendingId, 'voice');
-      if (saved) local = { ...local, uri: saved };
-    }
-    setReplying((current) => (current?.id === local.reply?.id ? null : current));
-    const existing = messagesRef.current.find((item) => item.clientId === pendingId);
-    const optimistic = {
+  function buildOptimistic(local, pendingId, existing) {
+    const createdAt = existing?.createdAt || new Date().toISOString();
+    return withTs({
       clientId: pendingId,
       senderId: user.id,
       conversationId,
       type: local.type,
       text: local.text || '',
-      mediaUrl: local.uri || '',
+      mediaUrl: local.uri || local.mediaUrl || '',
+      thumbUrl: local.thumbUrl || '',
       durationMs: local.durationMs || 0,
       waveform: local.waveform || existing?.waveform || [],
       replyTo: local.reply
@@ -626,16 +787,167 @@ export function ChatScreen({ navigation, route }) {
             mediaUrl: local.reply.mediaUrl || '',
           }
         : null,
-      localPath: existing?.localPath || local.uri || '',
-      createdAt: existing?.createdAt || new Date().toISOString(),
+      localPath: existing?.localPath || (local.type === 'voice' ? local.uri || '' : ''),
+      createdAt,
       pending: true,
       waiting: false,
       failed: false,
       local,
+    });
+  }
+
+  async function prepareLocal(local, pendingId) {
+    let next = local;
+    if (next.type === 'text') next = { ...next, text: String(next.text || '') };
+    if (next.type === 'voice' && next.uri && !/^https?:/i.test(next.uri)) {
+      const saved = await persistMedia(next.uri, pendingId, 'voice');
+      if (saved) next = { ...next, uri: saved };
+    }
+    if (next.type === 'text' && user?.e2eeEnabled && !next.ciphertext) {
+      try {
+        const keys = await loadOrCreateKeyPair();
+        const theirKey = conversation?.partner?.publicKey || '';
+        if (theirKey) {
+          next = {
+            ...next,
+            encrypted: true,
+            ciphertext: encryptText(next.text, theirKey, keys.secretKey),
+          };
+        }
+      } catch {
+        // Send plaintext if keys are unavailable.
+      }
+    }
+    return next;
+  }
+
+  async function deliverOutboxItem(item, { quiet = false } = {}) {
+    if (!item?.clientId || !user?.id) return 'failed';
+    if (sendingIds.current.has(item.clientId)) return 'busy';
+    if (messagesRef.current.some((row) => row.clientId === item.clientId && row.id)) {
+      await removeOutboxItem(user.id, item.clientId);
+      return 'sent';
+    }
+    sendingIds.current.add(item.clientId);
+    let local = {
+      type: item.type,
+      text: item.text,
+      uri: item.uri,
+      mediaUrl: item.mediaUrl,
+      thumbUrl: item.thumbUrl,
+      durationMs: item.durationMs,
+      waveform: item.waveform,
+      reply: item.reply,
+      encrypted: item.encrypted,
+      ciphertext: item.ciphertext,
     };
+    markPending(item.clientId, local);
+    try {
+      let mediaUrl = item.mediaUrl || '';
+      let thumbUrl = item.thumbUrl || '';
+      let stage = item.stage || 'upload';
+
+      if ((item.type === 'image' || item.type === 'voice') && item.uri && !mediaUrl) {
+        stage = 'upload';
+        const uploaded = await uploadMedia(token, item.uri, item.type);
+        mediaUrl = uploaded.url;
+        thumbUrl = uploaded.thumbUrl || thumbUrl;
+        local = { ...local, mediaUrl, thumbUrl };
+        await updateOutboxItem(user.id, item.clientId, {
+          mediaUrl,
+          thumbUrl,
+          stage: 'send',
+          attempts: 0,
+          nextAt: 0,
+        });
+        setMessages((prev) =>
+          prev.map((row) => (row.clientId === item.clientId ? { ...row, local, thumbUrl, mediaUrl: row.mediaUrl || item.uri } : row))
+        );
+        stage = 'send';
+      } else if (mediaUrl) {
+        stage = 'send';
+      }
+
+      if (!socket?.connected) {
+        markWaiting(item.clientId, local);
+        await updateOutboxItem(user.id, item.clientId, {
+          mediaUrl,
+          thumbUrl,
+          stage: mediaUrl || item.type === 'text' ? 'send' : stage,
+          nextAt: Date.now() + 3000,
+        });
+        return 'offline';
+      }
+
+      const payload = {
+        conversationId: item.conversationId || conversationId,
+        clientId: item.clientId,
+        type: item.type,
+        text: item.encrypted ? 'Encrypted message' : item.text,
+        mediaUrl,
+        thumbUrl,
+        durationMs: item.durationMs,
+        waveform: item.waveform || [],
+        replyTo: item.reply?.id || '',
+        ...(item.encrypted
+          ? {
+              encrypted: true,
+              ciphertext: item.ciphertext,
+            }
+          : {}),
+      };
+      let saved = await emitMessage(payload);
+      if (saved?.encrypted && item.text) saved = { ...saved, text: item.text };
+      if (item.uri && saved?.id) {
+        const localPath = await persistMedia(item.uri, saved.id, item.type);
+        if (localPath) saved = { ...saved, localPath };
+      }
+      await removeOutboxItem(user.id, item.clientId);
+      upsert({ ...saved, clientId: item.clientId }, item.clientId);
+      return 'sent';
+    } catch (err) {
+      const attempts = (item.attempts || 0) + 1;
+      const offline = isOffline(err);
+      if (offline || attempts < OUTBOX_MAX_ATTEMPTS) {
+        const delay = offline ? 3000 : outboxBackoffMs(attempts - 1);
+        markWaiting(item.clientId, local);
+        await updateOutboxItem(user.id, item.clientId, {
+          mediaUrl: local.mediaUrl || item.mediaUrl || '',
+          thumbUrl: local.thumbUrl || item.thumbUrl || '',
+          stage: local.mediaUrl || item.mediaUrl || item.type === 'text' ? 'send' : 'upload',
+          attempts,
+          nextAt: Date.now() + delay,
+        });
+        setTimeout(() => flushRef.current(), delay);
+        return 'offline';
+      }
+      markFailed(item.clientId, local);
+      await updateOutboxItem(user.id, item.clientId, {
+        stage: 'failed',
+        attempts,
+        mediaUrl: local.mediaUrl || item.mediaUrl || '',
+        thumbUrl: local.thumbUrl || item.thumbUrl || '',
+      });
+      if (!quiet) Alert.alert('Message', err.message);
+      return 'failed';
+    } finally {
+      sendingIds.current.delete(item.clientId);
+    }
+  }
+
+  async function sendPayload(local, pendingId = clientId(), { quiet = false } = {}) {
+    if (sendingIds.current.has(pendingId)) return 'busy';
+    if (!user?.id || !conversationId) return 'failed';
+
+    const prepared = await prepareLocal(local, pendingId);
+    setReplying((current) => (current?.id === prepared.reply?.id ? null : current));
+    const existing = messagesRef.current.find((item) => item.clientId === pendingId);
+    const optimistic = buildOptimistic(prepared, pendingId, existing);
     setMessages((prev) => [...prev.filter((item) => item.clientId !== pendingId), optimistic]);
-    if ((local.type === 'image' || local.type === 'voice') && local.uri && !existing?.localPath) {
-      persistMedia(local.uri, pendingId, local.type).then((path) => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+
+    if ((prepared.type === 'image' || prepared.type === 'voice') && prepared.uri && !existing?.localPath) {
+      persistMedia(prepared.uri, pendingId, prepared.type).then((path) => {
         if (!path) return;
         setMessages((prev) =>
           prev.map((item) =>
@@ -644,65 +956,82 @@ export function ChatScreen({ navigation, route }) {
         );
       });
     }
-    try {
-      let mediaUrl = local.mediaUrl || '';
-      if ((local.type === 'image' || local.type === 'voice') && local.uri && !mediaUrl) {
-        const uploaded = await uploadMedia(token, local.uri, local.type);
-        mediaUrl = uploaded.url;
-        local = { ...local, mediaUrl };
-        setMessages((prev) =>
-          prev.map((item) => (item.clientId === pendingId ? { ...item, local } : item))
-        );
-      }
-      if (!socket?.connected) {
-        markWaiting(pendingId, local);
-        return 'offline';
-      }
-      let saved = await emitMessage({
-        conversationId,
-        clientId: pendingId,
-        type: local.type,
-        text: local.text,
-        mediaUrl,
-        durationMs: local.durationMs,
-        waveform: local.waveform || [],
-        replyTo: local.reply?.id || '',
-      });
-      if (local.uri && saved?.id) {
-        const localPath = await persistMedia(local.uri, saved.id, local.type);
-        if (localPath) saved = { ...saved, localPath };
-      }
-      upsert({ ...saved, clientId: pendingId }, pendingId);
-      return 'sent';
-    } catch (err) {
-      if (isOffline(err)) {
-        markWaiting(pendingId, local);
-        setTimeout(() => flushRef.current(), 3000);
-        return 'offline';
-      }
-      markFailed(pendingId, local);
-      if (!quiet) Alert.alert('Message', err.message);
-      return 'failed';
-    } finally {
-      sendingIds.current.delete(pendingId);
+
+    if (prepared.type === 'image' || prepared.type === 'voice') {
+      prefetchMediaSign(token, prepared.type);
     }
+
+    const outboxItem = await enqueueOutbox(user.id, {
+      clientId: pendingId,
+      conversationId,
+      type: prepared.type,
+      text: prepared.text || '',
+      uri: prepared.uri || '',
+      mediaUrl: prepared.mediaUrl || '',
+      thumbUrl: prepared.thumbUrl || '',
+      durationMs: prepared.durationMs || 0,
+      waveform: prepared.waveform || [],
+      reply: prepared.reply || null,
+      encrypted: Boolean(prepared.encrypted),
+      ciphertext: prepared.ciphertext || '',
+      stage: prepared.mediaUrl || prepared.type === 'text' ? 'send' : 'upload',
+      attempts: 0,
+      nextAt: 0,
+      createdAt: optimistic.createdAt,
+      ts: optimistic.ts,
+    });
+
+    const result = await deliverOutboxItem(outboxItem, { quiet });
+    return result;
   }
 
   deliverRef.current = sendPayload;
   flushRef.current = async () => {
-    if (flushing.current || !socket?.connected) return;
-    const queued = messagesRef.current
-      .filter((item) => item.waiting && item.local && item.clientId && !sendingIds.current.has(item.clientId))
-      .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-    if (!queued.length) return;
+    if (flushing.current || !user?.id) return;
     flushing.current = true;
     try {
-      for (const item of queued) {
-        if (!socket.connected) break;
+      const queued = outboxReady(await loadOutbox(user.id)).filter(
+        (item) => !conversationId || item.conversationId === conversationId
+      );
+      const waitingMessages = messagesRef.current
+        .filter((item) => (item.waiting || item.failed) && item.local && item.clientId && !sendingIds.current.has(item.clientId))
+        .sort((a, b) => (a.ts || 0) - (b.ts || 0));
+
+      for (const message of waitingMessages) {
+        const already = queued.some((item) => item.clientId === message.clientId);
+        if (already) continue;
+        await enqueueOutbox(user.id, {
+          clientId: message.clientId,
+          conversationId,
+          type: message.local.type,
+          text: message.local.text || '',
+          uri: message.local.uri || '',
+          mediaUrl: message.local.mediaUrl || '',
+          thumbUrl: message.local.thumbUrl || '',
+          durationMs: message.local.durationMs || 0,
+          waveform: message.local.waveform || [],
+          reply: message.local.reply || null,
+          encrypted: Boolean(message.local.encrypted),
+          ciphertext: message.local.ciphertext || '',
+          stage: message.local.mediaUrl || message.local.type === 'text' ? 'send' : 'upload',
+          attempts: 0,
+          nextAt: 0,
+          createdAt: message.createdAt,
+          ts: message.ts,
+        });
+      }
+
+      const ready = outboxReady(await loadOutbox(user.id)).filter(
+        (item) => !conversationId || item.conversationId === conversationId
+      );
+      for (const item of ready) {
         if (sendingIds.current.has(item.clientId)) continue;
-        if (messagesRef.current.some((row) => row.clientId === item.clientId && row.id)) continue;
-        const result = await deliverRef.current(item.local, item.clientId, { quiet: true });
-        if (result === 'offline') break;
+        if (messagesRef.current.some((row) => row.clientId === item.clientId && row.id)) {
+          await removeOutboxItem(user.id, item.clientId);
+          continue;
+        }
+        const result = await deliverOutboxItem(item, { quiet: true });
+        if (result === 'offline' && !socket?.connected) break;
       }
     } finally {
       flushing.current = false;
@@ -715,7 +1044,35 @@ export function ChatScreen({ navigation, route }) {
       Alert.alert('Photos', 'Allow photo access to send pictures.');
       return;
     }
+    prefetchMediaSign(token, 'image');
     const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ['images'],
+      quality: 0.7,
+      allowsMultipleSelection: true,
+      selectionLimit: 8,
+    });
+    if (result.canceled || !result.assets?.length) return;
+    const reply = replyingRef.current;
+    const assets = result.assets.filter((asset) => asset?.uri);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(3, assets.length) }, async () => {
+      while (cursor < assets.length) {
+        const index = cursor;
+        cursor += 1;
+        await sendPayload({ type: 'image', uri: assets[index].uri, reply });
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  async function pickCamera() {
+    const permission = await ImagePicker.requestCameraPermissionsAsync();
+    if (!permission.granted) {
+      Alert.alert('Camera', 'Allow camera access to take a photo.');
+      return;
+    }
+    prefetchMediaSign(token, 'image');
+    const result = await ImagePicker.launchCameraAsync({
       mediaTypes: ['images'],
       quality: 0.7,
     });
@@ -742,10 +1099,13 @@ export function ChatScreen({ navigation, route }) {
 
   const playPosition = useRef(0);
   const playDuration = useRef(0);
+  const playToken = useRef(0);
 
   function stopPlayback() {
+    playToken.current += 1;
     playbackRef.current?.stop();
     playbackRef.current = null;
+    stopAllVoicePlayback();
   }
 
   function clearVoicePlace() {
@@ -755,15 +1115,46 @@ export function ChatScreen({ navigation, route }) {
     setPlayProgress(0);
   }
 
+  function markPlayed(id) {
+    if (!id) return;
+    setPlayedVoice((current) => {
+      if (current.has(id)) return current;
+      const next = new Set(current);
+      next.add(id);
+      return next;
+    });
+    markVoicePlayed(id);
+  }
+
+  function playNextVoice(afterId) {
+    const played = playedVoiceRef.current;
+    const list = messagesRef.current.filter((item) => item.type === 'voice' && !item.deleted);
+    const index = list.findIndex((item) => (item.id || item.clientId) === afterId);
+    if (index < 0) return;
+    for (let cursor = index + 1; cursor < list.length; cursor += 1) {
+      const next = list[cursor];
+      const nextId = next.id || next.clientId;
+      if (!localVoiceUri(next)) continue;
+      if (next.senderId === user.id) continue;
+      if (played.has(nextId) || (next.id && played.has(next.id))) continue;
+      startVoice(next, 0).catch(() => {});
+      return;
+    }
+  }
+
   async function startVoice(message, position) {
     const id = message.id || message.clientId;
     const uri = localVoiceUri(message);
     if (!uri) return;
     stopPlayback();
+    const token = playToken.current;
+    setPausedId(null);
+    setPlayingId(id);
+    if (message.senderId !== user.id) markPlayed(message.id || id);
     const controller = createVoiceController({
       uri,
       onUpdate: (status) => {
-        if (playbackRef.current !== controller) return;
+        if (playbackRef.current !== controller || playToken.current !== token) return;
         if (status.didFinish) {
           playPosition.current = 0;
           playDuration.current = 0;
@@ -772,6 +1163,7 @@ export function ChatScreen({ navigation, route }) {
           setPlayProgress(0);
           controller.stop();
           if (playbackRef.current === controller) playbackRef.current = null;
+          playNextVoice(id);
           return;
         }
         playPosition.current = status.position || 0;
@@ -782,6 +1174,10 @@ export function ChatScreen({ navigation, route }) {
         }
       },
     });
+    if (playToken.current !== token) {
+      controller.stop();
+      return;
+    }
     playbackRef.current = controller;
     const duration = (message.durationMs || 0) / 1000;
     playPosition.current = position;
@@ -789,7 +1185,17 @@ export function ChatScreen({ navigation, route }) {
       playDuration.current = duration;
       setPlayProgress(Math.max(0, Math.min(1, position / duration)));
     }
-    await controller.play(!speakerOn(), position);
+    controller.setRate?.(playbackRate);
+    try {
+      await controller.play(!speakerOn(), position);
+    } catch (err) {
+      if (playToken.current === token) throw err;
+      return;
+    }
+    if (playToken.current !== token || playbackRef.current !== controller) {
+      controller.stop();
+      return;
+    }
     setPausedId(null);
     setPlayingId(id);
   }
@@ -802,8 +1208,14 @@ export function ChatScreen({ navigation, route }) {
       setPlayingId(null);
       return;
     }
-    const resumeAt = pausedId === id ? playPosition.current : 0;
-    if (pausedId === id && playbackRef.current?.resume) {
+    // Switching notes: always kill the previous player before starting another.
+    if (playingId && playingId !== id) {
+      stopPlayback();
+      clearVoicePlace();
+    }
+    const samePaused = pausedId === id && playbackRef.current?.resume;
+    const resumeAt = samePaused ? playPosition.current : 0;
+    if (samePaused) {
       try {
         await playbackRef.current.resume();
         setPausedId(null);
@@ -892,7 +1304,61 @@ export function ChatScreen({ navigation, route }) {
   function copyHeld() {
     const message = held;
     setHeld(null);
-    if (message?.text) Clipboard.setStringAsync(message.text);
+    if (message?.text) {
+      Clipboard.setStringAsync(message.text);
+      toast.show('Copied');
+    }
+  }
+
+  function pinHeld() {
+    const message = held;
+    setHeld(null);
+    if (!message?.id) return;
+    const pinned = !message.pinned;
+    setMessages((prev) =>
+      prev.map((item) =>
+        item.id === message.id
+          ? { ...item, pinned }
+          : pinned
+            ? { ...item, pinned: false }
+            : item
+      )
+    );
+    setConversation((current) =>
+      current
+        ? {
+            ...current,
+            pinnedMessageId: pinned ? message.id : null,
+            pinnedMessage: pinned ? { ...message, pinned: true } : null,
+          }
+        : current
+    );
+    socket?.emit('message:pin', { conversationId, messageId: message.id, pinned });
+    Haptics.selectionAsync().catch(() => {});
+  }
+
+  async function shareHeld() {
+    const message = held;
+    setHeld(null);
+    if (!message || message.deleted) return;
+    try {
+      if (message.type === 'text' && message.text) {
+        await Sharing.shareAsync ? Sharing.shareAsync : null;
+        await Clipboard.setStringAsync(message.text);
+        if (await Sharing.isAvailableAsync()) {
+          // Share plain text via clipboard fallback when URI share is unavailable.
+        }
+        toast.show('Copied to share');
+        return;
+      }
+      const uri = displayUri(message) || message.mediaUrl;
+      if (!uri) return;
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(uri);
+      }
+    } catch (err) {
+      toast.show(err.message || 'Could not share');
+    }
   }
 
   function resendHeld() {
@@ -990,6 +1456,7 @@ export function ChatScreen({ navigation, route }) {
     const message = held;
     setHeld(null);
     if (!message?.id) return;
+    Haptics.selectionAsync().catch(() => {});
     setMessages((prev) =>
       prev.map((item) => {
         if (item.id !== message.id) return item;
@@ -1000,6 +1467,31 @@ export function ChatScreen({ navigation, route }) {
       })
     );
     socket?.emit('message:react', { conversationId, messageId: message.id, emoji });
+  }
+
+  function cycleRate() {
+    const next = nextPlaybackRate(playbackRate);
+    setPlaybackRate(next);
+    playbackRef.current?.setRate?.(next);
+  }
+
+  function sendGif(item) {
+    setGifOpen(false);
+    sendPayload({
+      type: 'gif',
+      mediaUrl: item.url,
+      thumbUrl: item.preview || item.url,
+      reply: replyingRef.current,
+    });
+  }
+
+  function sendSticker(item) {
+    setGifOpen(false);
+    sendPayload({
+      type: 'sticker',
+      text: item.emoji,
+      reply: replyingRef.current,
+    });
   }
 
   const styles = useMemo(() => makeChatStyles(colors), [colors]);
@@ -1028,6 +1520,8 @@ export function ChatScreen({ navigation, route }) {
       })
     : 'Connecting…';
 
+  const pinned = conversation.pinnedMessage;
+
   return (
     <KeyboardScreen style={styles.screen} footerInset={Math.max(insets.bottom, 8)}>
       <Header
@@ -1046,11 +1540,23 @@ export function ChatScreen({ navigation, route }) {
             />
           </Pressable>
         }
+        right={
+          <Pressable onPress={() => navigation.navigate('Search')} hitSlop={12} accessibilityRole="button" accessibilityLabel="Search chat">
+            <Ionicons name="search" size={22} color={colors.onHeader} />
+          </Pressable>
+        }
       />
+      <OfflineBanner connected={connected} />
+      {pinned ? (
+        <Pressable style={styles.pinBanner} onPress={() => focusMessage(pinned.id)} accessibilityLabel="Pinned message">
+          <Ionicons name="pin" size={16} color={colors.teal} />
+          <Text style={styles.pinText} numberOfLines={1}>
+            {previewLabel(pinned)}
+          </Text>
+        </Pressable>
+      ) : null}
       {loading ? (
-        <View style={styles.center}>
-          <ActivityIndicator color={colors.teal} />
-        </View>
+        <ChatSkeleton />
       ) : (
         <View style={styles.chatPane}>
           <FlatList
@@ -1061,6 +1567,10 @@ export function ChatScreen({ navigation, route }) {
             scrollEventThrottle={64}
             onViewableItemsChanged={onViewableItemsChanged}
             viewabilityConfig={viewabilityConfig}
+            initialNumToRender={18}
+            maxToRenderPerBatch={12}
+            windowSize={9}
+            removeClippedSubviews
             onScrollToIndexFailed={(info) => {
               setTimeout(() => {
                 listRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.5 });
@@ -1072,10 +1582,15 @@ export function ChatScreen({ navigation, route }) {
             keyboardShouldPersistTaps="handled"
             onEndReached={loadOlder}
             onEndReachedThreshold={0.2}
+            ListHeaderComponent={<TypingBubble activity={partnerActivity} />}
             renderItem={({ item }) =>
               item.kind === 'day' ? (
                 <View style={styles.dayWrap}>
                   <Text style={styles.day}>{item.label}</Text>
+                </View>
+              ) : item.kind === 'unread' ? (
+                <View style={styles.unreadWrap}>
+                  <Text style={styles.unread}>{item.label}</Text>
                 </View>
               ) : (
                 <MessageBubble
@@ -1090,17 +1605,23 @@ export function ChatScreen({ navigation, route }) {
                       ? playProgress
                       : 0
                   }
+                  playbackRate={playbackRate}
+                  onCycleRate={cycleRate}
                   onToggleVoice={toggleVoice}
                   onSeekVoice={seekVoice}
                   onDownloadVoice={(message) => downloadVoice(message, true)}
                   voiceReady={item.message.type !== 'voice' || Boolean(localVoiceUri(item.message))}
                   voiceDownloading={Boolean(item.message.id && voiceBusy[item.message.id])}
+                  voicePlayed={playedVoice.has(item.message.id) || playedVoice.has(item.message.clientId)}
                   onToggleSpeaker={switchSpeaker}
                   onOpenImage={setViewer}
                   onReply={startReply}
                   onJump={focusMessage}
                   onHold={setHeld}
                   highlight={highlightId === item.message.id}
+                  highlightQuery={highlightId === item.message.id ? highlightQuery : ''}
+                  groupStart={item.groupStart}
+                  groupEnd={item.groupEnd}
                   onRetry={() => item.message.local && sendPayload(item.message.local, item.message.clientId)}
                 />
               )
@@ -1112,8 +1633,18 @@ export function ChatScreen({ navigation, route }) {
             </View>
           ) : null}
           {showJump ? (
-            <Pressable style={styles.jump} onPress={jumpToLatest} hitSlop={8}>
+            <Pressable
+              style={styles.jump}
+              onPress={jumpToLatest}
+              hitSlop={8}
+              accessibilityLabel={`Jump to latest${conversation.stats?.unread ? `, ${conversation.stats.unread} unread` : ''}`}
+            >
               <Ionicons name="chevron-down" size={22} color={colors.header} />
+              {conversation.stats?.unread > 0 ? (
+                <View style={styles.jumpBadge}>
+                  <Text style={styles.jumpBadgeText}>{conversation.stats.unread}</Text>
+                </View>
+              ) : null}
             </Pressable>
           ) : null}
         </View>
@@ -1133,6 +1664,9 @@ export function ChatScreen({ navigation, route }) {
           }}
           onSendText={(text) => sendPayload({ type: 'text', text, reply: replyingRef.current })}
           onPickImage={pickImage}
+          onPickCamera={pickCamera}
+          onOpenStickers={openStickers}
+          onOpenGifs={openGifs}
           onVoice={(uri, durationMs, waveform) =>
             sendPayload({ type: 'voice', uri, durationMs, waveform, reply: replyingRef.current })
           }
@@ -1146,18 +1680,27 @@ export function ChatScreen({ navigation, route }) {
         onClose={() => setHeld(null)}
         onReact={reactHeld}
         onCopy={copyHeld}
+        onPin={pinHeld}
+        onShare={shareHeld}
         onEdit={editHeld}
+        onReply={() => {
+          const message = held;
+          setHeld(null);
+          if (message) startReply(message);
+        }}
         onStar={starHeld}
         onResend={resendHeld}
         onDelete={deleteHeld}
       />
-      <Modal visible={Boolean(viewer)} transparent animationType="fade" onRequestClose={() => setViewer(null)}>
-        <Pressable style={styles.viewer} onPress={() => setViewer(null)}>
-          {viewer ? (
-            <Image pointerEvents="none" source={{ uri: viewer }} style={styles.fullImage} resizeMode="contain" />
-          ) : null}
-        </Pressable>
-      </Modal>
+      <GifPicker
+        token={token}
+        visible={gifOpen}
+        initialTab={pickerTab}
+        onClose={() => setGifOpen(false)}
+        onPickGif={sendGif}
+        onPickSticker={sendSticker}
+      />
+      <MediaViewer uri={viewer} onClose={() => setViewer(null)} />
     </KeyboardScreen>
   );
 }
@@ -1227,6 +1770,39 @@ function makeChatStyles(colors) {
     shadowOffset: { width: 0, height: 2 },
     zIndex: 2,
   },
+  jumpBadge: {
+    position: 'absolute',
+    top: -4,
+    right: -4,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: colors.teal,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
+  },
+  jumpBadgeText: {
+    color: colors.onHeader,
+    fontFamily: font.bold,
+    fontSize: 10,
+  },
+  pinBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    backgroundColor: colors.surface,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.shell,
+  },
+  pinText: {
+    flex: 1,
+    color: colors.text,
+    fontFamily: font.medium,
+    fontSize: 13,
+  },
   hello: {
     position: 'absolute',
     top: '46%',
@@ -1238,15 +1814,19 @@ function makeChatStyles(colors) {
     paddingHorizontal: 12,
     paddingVertical: 6,
   },
-  viewer: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.92)',
+  unreadWrap: {
     alignItems: 'center',
-    justifyContent: 'center',
+    marginVertical: 10,
   },
-  fullImage: {
-    width: '100%',
-    height: '80%',
+  unread: {
+    backgroundColor: colors.teal,
+    color: colors.onHeader,
+    overflow: 'hidden',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    fontSize: 12,
+    fontFamily: font.bold,
   },
   });
 }

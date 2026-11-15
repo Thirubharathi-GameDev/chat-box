@@ -8,7 +8,20 @@ import { EmojiPanel } from './EmojiPanel';
 
 const EDIT_WINDOW_MS = 15 * 60 * 1000;
 
-export function MessageActions({ message, myId, onClose, onReact, onCopy, onStar, onEdit, onResend, onDelete }) {
+export function MessageActions({
+  message,
+  myId,
+  onClose,
+  onReact,
+  onCopy,
+  onStar,
+  onPin,
+  onShare,
+  onEdit,
+  onReply,
+  onResend,
+  onDelete,
+}) {
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const styles = useMemo(() => makeStyles(colors), [colors]);
@@ -29,12 +42,19 @@ export function MessageActions({ message, myId, onClose, onReact, onCopy, onStar
 
   if (!message) return null;
   const canCopy = message.type === 'text' && Boolean(message.text) && !message.deleted;
-  const canResend = !message.deleted && (message.type === 'text' ? Boolean(message.text) : Boolean(message.mediaUrl || message.localPath || message.local?.uri));
+  const canShare = !message.deleted && (canCopy || Boolean(message.mediaUrl || message.localPath));
+  const canResend =
+    !message.deleted &&
+    (message.type === 'text'
+      ? Boolean(message.text)
+      : Boolean(message.mediaUrl || message.localPath || message.local?.uri || message.text));
   const saved = Boolean(message.id) && !message.deleted;
-  const canEdit = saved
-    && message.senderId === myId
-    && message.type === 'text'
-    && Date.now() - new Date(message.createdAt).getTime() < EDIT_WINDOW_MS;
+  const canReply = saved && typeof onReply === 'function';
+  const canEdit =
+    saved &&
+    message.senderId === myId &&
+    message.type === 'text' &&
+    Date.now() - new Date(message.createdAt).getTime() < EDIT_WINDOW_MS;
 
   return (
     <Modal visible transparent animationType="fade" onRequestClose={onClose}>
@@ -56,6 +76,12 @@ export function MessageActions({ message, myId, onClose, onReact, onCopy, onStar
               </Pressable>
             </View>
           ) : null}
+          {canReply ? (
+            <Pressable style={styles.row} onPress={onReply}>
+              <Ionicons name="arrow-undo-outline" size={20} color={colors.text} />
+              <Text style={styles.label}>Reply</Text>
+            </Pressable>
+          ) : null}
           {canEdit ? (
             <Pressable style={styles.row} onPress={onEdit}>
               <Ionicons name="pencil-outline" size={20} color={colors.text} />
@@ -66,6 +92,18 @@ export function MessageActions({ message, myId, onClose, onReact, onCopy, onStar
             <Pressable style={styles.row} onPress={onCopy}>
               <Ionicons name="copy-outline" size={20} color={colors.text} />
               <Text style={styles.label}>Copy</Text>
+            </Pressable>
+          ) : null}
+          {canShare ? (
+            <Pressable style={styles.row} onPress={onShare}>
+              <Ionicons name="share-outline" size={20} color={colors.text} />
+              <Text style={styles.label}>Share</Text>
+            </Pressable>
+          ) : null}
+          {saved ? (
+            <Pressable style={styles.row} onPress={onPin}>
+              <Ionicons name={message.pinned ? 'pin' : 'pin-outline'} size={20} color={colors.text} />
+              <Text style={styles.label}>{message.pinned ? 'Unpin' : 'Pin'}</Text>
             </Pressable>
           ) : null}
           {saved ? (
@@ -100,41 +138,40 @@ function makeStyles(colors) {
     },
     sheet: {
       backgroundColor: colors.surface,
-      borderRadius: 22,
-      padding: 12,
+      borderRadius: 18,
+      paddingVertical: 8,
+      overflow: 'hidden',
     },
     reactions: {
       flexDirection: 'row',
-      justifyContent: 'space-between',
-      backgroundColor: colors.background,
-      borderRadius: 18,
-      paddingHorizontal: 8,
-      paddingVertical: 8,
-      marginBottom: 8,
+      justifyContent: 'space-around',
+      paddingHorizontal: 10,
+      paddingVertical: 10,
     },
     reaction: {
-      width: 36,
-      height: 36,
-      borderRadius: 18,
+      width: 42,
+      height: 42,
+      borderRadius: 21,
       alignItems: 'center',
       justifyContent: 'center',
-    },
-    reactionOn: {
       backgroundColor: colors.shell,
     },
+    reactionOn: {
+      backgroundColor: colors.outgoing,
+    },
     emoji: {
-      fontSize: 24,
+      fontSize: 22,
     },
     row: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 12,
-      paddingHorizontal: 10,
+      gap: 14,
+      paddingHorizontal: 18,
       paddingVertical: 14,
     },
     label: {
       color: colors.text,
-      fontFamily: font.semibold,
+      fontFamily: font.medium,
       fontSize: 16,
     },
     danger: {

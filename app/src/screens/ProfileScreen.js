@@ -1,8 +1,9 @@
 import { Ionicons } from '@expo/vector-icons';
-import Constants from 'expo-constants';
+import * as FileSystem from 'expo-file-system/legacy';
 import * as ImagePicker from 'expo-image-picker';
+import * as Sharing from 'expo-sharing';
 import { useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Linking, Pressable, ScrollView, Switch, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { api, uploadProfilePhoto } from '../api';
 import { useAuth } from '../auth/AuthContext';
 import { Avatar } from '../components/Avatar';
@@ -10,20 +11,74 @@ import { Field, PrimaryButton } from '../components/Field';
 import { Header } from '../components/Header';
 import { LOCK_INTERVALS } from '../appLock';
 import { useAppLock } from '../components/AppLock';
+import { clearKeyPair, loadOrCreateKeyPair } from '../e2ee';
 import { loadPushEnabled, savePushEnabled, syncAccountPush } from '../notifications';
+import { useChat } from '../state/ChatContext';
 import { font, themes, useColors, useTheme } from '../theme';
 import { KeyboardScreen } from '../useKeyboardInset';
 
+function SettingRow({ title, value, onValueChange, disabled, colors, last }) {
+  return (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: 16,
+        paddingVertical: 14,
+        borderBottomWidth: last ? 0 : StyleSheet.hairlineWidth,
+        borderBottomColor: colors.line,
+      }}
+    >
+      <Text style={{ color: colors.text, fontFamily: font.semibold, fontSize: 16, flex: 1, paddingRight: 12 }}>
+        {title}
+      </Text>
+      <Switch
+        value={value}
+        onValueChange={onValueChange}
+        disabled={disabled}
+        trackColor={{ false: colors.shell, true: colors.teal }}
+        thumbColor={colors.surface}
+      />
+    </View>
+  );
+}
+
+function LinkRow({ icon, label, onPress, colors, last }) {
+  return (
+    <Pressable
+      onPress={onPress}
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: 16,
+        paddingVertical: 15,
+        borderBottomWidth: last ? 0 : StyleSheet.hairlineWidth,
+        borderBottomColor: colors.line,
+      }}
+    >
+      <Ionicons name={icon} size={20} color={colors.text} />
+      <Text style={{ color: colors.text, fontFamily: font.semibold, fontSize: 16, marginLeft: 12, flex: 1 }}>
+        {label}
+      </Text>
+      <Ionicons name="chevron-forward" size={18} color={colors.muted} />
+    </Pressable>
+  );
+}
+
 export function ProfileScreen({ navigation }) {
   const { token, user, applyUser } = useAuth();
+  const { conversation } = useChat();
   const appLock = useAppLock();
   const { id, setTheme } = useTheme();
   const colors = useColors();
   const [name, setName] = useState(user?.displayName || '');
+  const [mood, setMood] = useState(user?.mood || '');
+  const [moodEmoji, setMoodEmoji] = useState(user?.moodEmoji || '');
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [pushOn, setPushOn] = useState(true);
   const [pushBusy, setPushBusy] = useState(false);
+  const [e2eeOn, setE2eeOn] = useState(Boolean(user?.e2eeEnabled));
 
   useEffect(() => {
     if (!user?.id) return undefined;
@@ -47,19 +102,12 @@ export function ProfileScreen({ navigation }) {
         setPushOn(false);
         await savePushEnabled(user.id, false);
         if (result.reason === 'permission') {
-          Alert.alert(
-            'Notifications',
-            'Allow notifications for Kin in your phone settings, then turn this on again.',
-            [
-              { text: 'Not now', style: 'cancel' },
-              { text: 'Open settings', onPress: () => Linking.openSettings() },
-            ]
-          );
+          Alert.alert('Notifications', 'Allow notifications for Kin in Settings, then try again.', [
+            { text: 'Not now', style: 'cancel' },
+            { text: 'Open settings', onPress: () => Linking.openSettings() },
+          ]);
         } else {
-          Alert.alert(
-            'Notifications',
-            'This install could not register the phone with Firebase, so push stays off.'
-          );
+          Alert.alert('Notifications', 'Could not register this phone for push.');
         }
       }
     } catch (err) {
@@ -95,169 +143,237 @@ export function ProfileScreen({ navigation }) {
     }
   }
 
-  async function saveName() {
+  async function saveProfile() {
     setSaving(true);
     try {
       const data = await api('/api/me', { token, method: 'PATCH', body: { displayName: name } });
       applyUser(data.user);
+      if (mood !== (user?.mood || '') || moodEmoji !== (user?.moodEmoji || '')) {
+        const moodData = await api('/api/me/mood', {
+          token,
+          method: 'PATCH',
+          body: { mood, moodEmoji },
+        });
+        applyUser(moodData.user);
+      }
       navigation.goBack();
     } catch (err) {
-      Alert.alert('Name', err.message);
+      Alert.alert('Profile', err.message);
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function toggleE2ee(next) {
+    try {
+      if (next) {
+        const keys = await loadOrCreateKeyPair();
+        const data = await api('/api/me/e2ee', {
+          token,
+          method: 'PATCH',
+          body: { enabled: true, publicKey: keys.publicKey },
+        });
+        applyUser(data.user);
+        setE2eeOn(true);
+      } else {
+        await clearKeyPair();
+        const data = await api('/api/me/e2ee', {
+          token,
+          method: 'PATCH',
+          body: { enabled: false, publicKey: '' },
+        });
+        applyUser(data.user);
+        setE2eeOn(false);
+      }
+    } catch (err) {
+      Alert.alert('Encryption', err.message);
+    }
+  }
+
+  async function exportChat() {
+    if (!conversation?.id) {
+      Alert.alert('Export', 'Connect with someone first.');
+      return;
+    }
+    try {
+      const data = await api(`/api/conversation/${conversation.id}/export`, { token });
+      const path = `${FileSystem.cacheDirectory}kin-chat-export.json`;
+      await FileSystem.writeAsStringAsync(path, JSON.stringify(data, null, 2));
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(path, { mimeType: 'application/json', dialogTitle: 'Export chat' });
+      } else {
+        Alert.alert('Export', 'Export saved on this device.');
+      }
+    } catch (err) {
+      Alert.alert('Export', err.message);
     }
   }
 
   return (
     <KeyboardScreen style={{ backgroundColor: colors.background }}>
       <Header title="Profile" onBack={() => navigation.goBack()} />
-      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingHorizontal: 22, paddingTop: 28, paddingBottom: 36 }}>
-        <View style={{ alignItems: 'center' }}>
-          <Pressable onPress={changePhoto} disabled={uploading}>
-            <Avatar name={user?.displayName} photoUrl={user?.photoUrl} size={120} />
+      <ScrollView
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{ paddingHorizontal: 22, paddingTop: 24, paddingBottom: 40 }}
+      >
+        <View style={{ alignItems: 'center', marginBottom: 24 }}>
+          <Pressable onPress={changePhoto} disabled={uploading} accessibilityLabel="Change photo">
+            <Avatar name={user?.displayName} photoUrl={user?.photoUrl} size={112} />
             <View
               style={{
                 position: 'absolute',
-                right: 2,
-                bottom: 2,
-                width: 34,
-                height: 34,
-                borderRadius: 17,
+                right: 0,
+                bottom: 0,
+                width: 32,
+                height: 32,
+                borderRadius: 16,
                 backgroundColor: colors.teal,
                 alignItems: 'center',
                 justifyContent: 'center',
                 borderWidth: 2,
-                borderColor: colors.surface,
+                borderColor: colors.background,
               }}
             >
               {uploading ? (
                 <ActivityIndicator color={colors.onHeader} size="small" />
               ) : (
-                <Ionicons name="camera" size={16} color={colors.onHeader} />
+                <Ionicons name="camera" size={15} color={colors.onHeader} />
               )}
             </View>
           </Pressable>
-          <Text style={{ color: colors.muted, fontFamily: font.medium, marginTop: 12, marginBottom: 22 }}>
-            Tap the photo to change it
+          <Text style={{ color: colors.text, fontFamily: font.bold, fontSize: 24, marginTop: 14 }}>
+            {user?.displayName || 'You'}
           </Text>
+          <Text style={{ color: colors.muted, fontFamily: font.medium, marginTop: 4 }}>{user?.userId}</Text>
         </View>
+
         <Field label="Name" value={name} onChangeText={setName} placeholder="Your name" maxLength={40} />
-        <Text style={{ color: colors.muted, fontFamily: font.medium, marginBottom: 22 }}>User ID · {user?.userId}</Text>
+        <View style={{ flexDirection: 'row', gap: 10 }}>
+          <View style={{ width: 88 }}>
+            <Field label="Emoji" value={moodEmoji} onChangeText={setMoodEmoji} placeholder="😊" maxLength={8} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Field label="Mood" value={mood} onChangeText={setMood} placeholder="Feeling…" maxLength={40} />
+          </View>
+        </View>
+
         <View
           style={{
-            flexDirection: 'row',
-            alignItems: 'center',
             backgroundColor: colors.surface,
-            borderRadius: 20,
-            paddingHorizontal: 16,
-            paddingVertical: 14,
-            marginBottom: 22,
+            borderRadius: 18,
+            overflow: 'hidden',
+            marginBottom: 14,
           }}
         >
-          <View style={{ flex: 1, paddingRight: 12 }}>
-            <Text style={{ color: colors.text, fontFamily: font.bold, fontSize: 16 }}>Push notifications</Text>
-            <Text style={{ color: colors.muted, fontFamily: font.medium, marginTop: 4, lineHeight: 20 }}>
-              When this is on, this phone receives new messages for {user?.userId}.
-            </Text>
-          </View>
-          <Switch
+          <SettingRow
+            title="Notifications"
             value={pushOn}
             onValueChange={togglePush}
             disabled={pushBusy}
-            trackColor={{ false: colors.shell, true: colors.teal }}
-            thumbColor={colors.surface}
+            colors={colors}
           />
+          <SettingRow
+            title="App lock"
+            value={appLock.enabled}
+            onValueChange={(next) => (next ? appLock.beginSetup() : appLock.beginDisable())}
+            colors={colors}
+            last={!appLock.enabled}
+          />
+          {appLock.enabled ? (
+            <>
+              <View style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 16, paddingVertical: 12 }}>
+                {LOCK_INTERVALS.map((item) => {
+                  const selected = item.ms === appLock.intervalMs;
+                  return (
+                    <Pressable
+                      key={item.id}
+                      onPress={() => appLock.chooseInterval(item.ms)}
+                      style={{
+                        flex: 1,
+                        borderRadius: 12,
+                        paddingVertical: 9,
+                        alignItems: 'center',
+                        backgroundColor: selected ? colors.header : colors.background,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: selected ? colors.onHeader : colors.text,
+                          fontFamily: font.semibold,
+                          fontSize: 13,
+                        }}
+                      >
+                        {item.label.replace(' minutes', 'm').replace('1 hour', '1h')}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <SettingRow
+                title="Biometrics"
+                value={appLock.biometrics}
+                onValueChange={(next) => appLock.setBiometrics(next)}
+                colors={colors}
+              />
+            </>
+          ) : null}
+          <SettingRow title="Encryption" value={e2eeOn} onValueChange={toggleE2ee} colors={colors} last />
         </View>
+
         <View
           style={{
             backgroundColor: colors.surface,
-            borderRadius: 20,
-            paddingHorizontal: 16,
-            paddingVertical: 14,
+            borderRadius: 18,
+            overflow: 'hidden',
             marginBottom: 22,
           }}
         >
-          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-            <View style={{ flex: 1, paddingRight: 12 }}>
-              <Text style={{ color: colors.text, fontFamily: font.bold, fontSize: 16 }}>App lock</Text>
-              <Text style={{ color: colors.muted, fontFamily: font.medium, marginTop: 4, lineHeight: 20 }}>
-                A 4-digit PIN stays on this phone for this account. It is not saved on the server.
-              </Text>
-            </View>
-            <Switch
-              value={appLock.enabled}
-              onValueChange={(next) => (next ? appLock.beginSetup() : appLock.beginDisable())}
-              trackColor={{ false: colors.shell, true: colors.teal }}
-              thumbColor={colors.surface}
-            />
-          </View>
-          {appLock.enabled ? (
-            <View style={{ flexDirection: 'row', gap: 8, marginTop: 14 }}>
-              {LOCK_INTERVALS.map((item) => {
-                const selected = item.ms === appLock.intervalMs;
-                return (
-                  <Pressable
-                    key={item.id}
-                    onPress={() => appLock.chooseInterval(item.ms)}
-                    style={{
-                      flex: 1,
-                      borderRadius: 14,
-                      paddingVertical: 10,
-                      alignItems: 'center',
-                      backgroundColor: selected ? colors.header : colors.background,
-                    }}
-                  >
-                    <Text style={{ color: selected ? colors.onHeader : colors.text, fontFamily: font.semibold, fontSize: 13 }}>
-                      {item.label.replace(' minutes', ' min').replace('1 hour', '1 hr')}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : null}
+          <LinkRow
+            icon="phone-portrait-outline"
+            label="Devices"
+            onPress={() => navigation.navigate('Sessions')}
+            colors={colors}
+          />
+          <LinkRow icon="download-outline" label="Export chat" onPress={exportChat} colors={colors} last />
         </View>
-        <Text style={{ color: colors.text, fontFamily: font.bold, fontSize: 22, marginBottom: 6 }}>Theme</Text>
-        <Text style={{ color: colors.muted, fontFamily: font.medium, marginBottom: 14, lineHeight: 20 }}>
-          The whole app follows the one you pick. It stays on this phone.
-        </Text>
-        {themes.map((theme) => {
-          const selected = theme.id === id;
-          return (
-            <Pressable
-              key={theme.id}
-              onPress={() => setTheme(theme.id)}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                backgroundColor: colors.surface,
-                borderRadius: 20,
-                padding: 12,
-                marginBottom: 10,
-                transform: [{ scale: pressed ? 0.99 : 1 }],
-                borderWidth: selected ? 1.5 : 0,
-                borderColor: colors.teal,
-              })}
-            >
-              <View style={{ width: 54, height: 40, borderRadius: 12, overflow: 'hidden', flexDirection: 'row' }}>
-                <View style={{ flex: 1, backgroundColor: theme.colors.header }} />
-                <View style={{ flex: 1, backgroundColor: theme.colors.outgoing }} />
-                <View style={{ flex: 1, backgroundColor: theme.colors.green }} />
-              </View>
-              <View style={{ flex: 1, marginLeft: 12 }}>
-                <Text style={{ color: colors.text, fontFamily: font.bold, fontSize: 16 }}>{theme.name}</Text>
-                <Text style={{ color: colors.muted, fontFamily: font.medium, marginTop: 2 }}>{theme.line}</Text>
-              </View>
-              {selected ? <Ionicons name="checkmark-circle" size={22} color={colors.teal} /> : null}
-            </Pressable>
-          );
-        })}
-        <Text style={{ color: colors.muted, fontFamily: font.medium, lineHeight: 20, marginTop: 8, marginBottom: 16 }}>
-          Messages, photos, and voice notes are kept on this phone, so the chat still opens when you are offline.
-        </Text>
-        <PrimaryButton label="Save name" onPress={saveName} busy={saving} icon="check" />
-        <Text style={{ color: colors.muted, fontFamily: font.medium, textAlign: 'center', marginTop: 16 }}>
-          Version {'1.0.4'}
-        </Text>
+
+        <Text style={{ color: colors.text, fontFamily: font.bold, fontSize: 18, marginBottom: 12 }}>Theme</Text>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 22 }}>
+          {themes.map((theme) => {
+            const selected = theme.id === id;
+            return (
+              <Pressable
+                key={theme.id}
+                onPress={() => setTheme(theme.id)}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                accessibilityLabel={`${theme.name} theme`}
+                style={({ pressed }) => ({
+                  width: '47%',
+                  backgroundColor: colors.surface,
+                  borderRadius: 16,
+                  padding: 10,
+                  transform: [{ scale: pressed ? 0.98 : 1 }],
+                  borderWidth: selected ? 1.5 : 1,
+                  borderColor: selected ? colors.teal : colors.line,
+                })}
+              >
+                <View style={{ height: 36, borderRadius: 10, overflow: 'hidden', flexDirection: 'row', marginBottom: 8 }}>
+                  <View style={{ flex: 1, backgroundColor: theme.colors.header }} />
+                  <View style={{ flex: 1, backgroundColor: theme.colors.outgoing }} />
+                  <View style={{ flex: 1, backgroundColor: theme.colors.incoming }} />
+                  <View style={{ flex: 1, backgroundColor: theme.colors.teal }} />
+                </View>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <Text style={{ color: colors.text, fontFamily: font.bold, fontSize: 14, flex: 1 }}>{theme.name}</Text>
+                  {selected ? <Ionicons name="checkmark-circle" size={18} color={colors.teal} /> : null}
+                </View>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <PrimaryButton label="Save" onPress={saveProfile} busy={saving} icon="check" />
       </ScrollView>
     </KeyboardScreen>
   );

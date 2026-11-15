@@ -9,7 +9,9 @@ import { loadPushEnabled, setAppBadge, syncAccountPush, watchDelivery } from '..
 import { loadConversation, loadDraft, saveConversation, saveDraft } from '../cache';
 import { loadSpeakerPreference } from '../speaker';
 
-const ChatContext = createContext(null);
+const ConnectionContext = createContext(null);
+const ConversationContext = createContext(null);
+const DraftContext = createContext(null);
 
 function lastMessageFrom(message) {
   return {
@@ -20,6 +22,12 @@ function lastMessageFrom(message) {
   };
 }
 
+function newerSeen(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return new Date(a) >= new Date(b) ? a : b;
+}
+
 export function ChatProvider({ children }) {
   const { token, user } = useAuth();
   const [socket, setSocket] = useState(null);
@@ -28,11 +36,56 @@ export function ChatProvider({ children }) {
   const [conversationReady, setConversationReady] = useState(false);
   const [partnerActivity, setPartnerActivity] = useState('');
   const [draft, setDraftState] = useState({ text: '', reply: null });
+  const [nudgeAt, setNudgeAt] = useState(null);
   const draftLoaded = useRef(false);
+  const liveOnline = useRef(null);
+  const refreshTimer = useRef(null);
+  const refreshInFlight = useRef(null);
 
   const signedIn = Boolean(token && user?.displayName);
   const conversationRef = useRef(null);
   conversationRef.current = conversation;
+
+  const refreshConversation = useCallback(() => {
+    if (!token) return;
+    if (refreshInFlight.current) return refreshInFlight.current;
+    clearTimeout(refreshTimer.current);
+    refreshInFlight.current = api('/api/conversation', { token })
+      .then((data) => {
+        if (!data.conversation) {
+          setConversation(null);
+          return;
+        }
+        setConversation((current) => {
+          const remote = data.conversation;
+          const next = {
+            ...remote,
+            partner: {
+              ...remote.partner,
+              online:
+                liveOnline.current === null
+                  ? current?.partner?.online || remote.partner.online
+                  : liveOnline.current,
+              lastSeenAt: newerSeen(current?.partner?.lastSeenAt, remote.partner.lastSeenAt),
+            },
+          };
+          if (user?.id) saveConversation(user.id, next);
+          return next;
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        refreshInFlight.current = null;
+      });
+    return refreshInFlight.current;
+  }, [token, user?.id]);
+
+  const scheduleRefresh = useCallback(() => {
+    clearTimeout(refreshTimer.current);
+    refreshTimer.current = setTimeout(() => {
+      refreshConversation();
+    }, 400);
+  }, [refreshConversation]);
 
   useEffect(() => {
     if (!signedIn) {
@@ -87,18 +140,11 @@ export function ChatProvider({ children }) {
       timeout: 12000,
     });
     setSocket(next);
-    const liveOnline = { current: null };
 
     const onConnect = () => {
       setConnected(true);
       next.emit('app:foreground', { active: AppState.currentState === 'active' });
     };
-
-    function newerSeen(a, b) {
-      if (!a) return b || null;
-      if (!b) return a;
-      return new Date(a) >= new Date(b) ? a : b;
-    }
     const onAppState = (state) => {
       if (next.connected) next.emit('app:foreground', { active: state === 'active' });
     };
@@ -108,40 +154,48 @@ export function ChatProvider({ children }) {
       setConversation(nextConversation);
       if (user?.id && nextConversation) saveConversation(user.id, nextConversation);
     };
-    const refreshConversation = () => {
-      api('/api/conversation', { token })
-        .then((data) => {
-          setConversation((current) => {
-            if (!data.conversation) return null;
-            const remote = data.conversation;
-            if (!current) {
-              return {
-                ...remote,
-                partner: {
-                  ...remote.partner,
-                  online: liveOnline.current === null ? remote.partner.online : liveOnline.current,
-                },
-              };
-            }
-            return {
-              ...remote,
-              partner: {
-                ...remote.partner,
-                online: liveOnline.current === null ? Boolean(remote.partner.online) : liveOnline.current,
-                lastSeenAt: newerSeen(current.partner?.lastSeenAt, remote.partner.lastSeenAt),
-              },
-            };
-          });
-          if (user?.id && data.conversation) saveConversation(user.id, data.conversation);
-        })
-        .catch(() => {});
-    };
     const onMessage = ({ message }) => {
       setConversation((current) => {
         if (!current || current.id !== message.conversationId) return current;
-        return { ...current, lastMessage: lastMessageFrom(message) };
+        const mine = message.senderId === user?.id;
+        return {
+          ...current,
+          lastMessage: lastMessageFrom(message),
+          stats: {
+            ...current.stats,
+            total: (current.stats?.total || 0) + 1,
+            sent: (current.stats?.sent || 0) + (mine ? 1 : 0),
+            received: (current.stats?.received || 0) + (mine ? 0 : 1),
+            unread: mine ? current.stats?.unread || 0 : (current.stats?.unread || 0) + 1,
+          },
+          unreadMessage: mine
+            ? current.unreadMessage
+            : {
+                type: message.type,
+                text: previewLabel(message),
+                createdAt: message.createdAt,
+              },
+        };
       });
-      refreshConversation();
+    };
+    const onUnread = (payload) => {
+      setConversation((current) => {
+        if (!current || current.id !== payload.conversationId) return current;
+        if (payload.userId && payload.userId !== user?.id && payload.lastMessage) {
+          return {
+            ...current,
+            lastMessage: payload.lastMessage,
+          };
+        }
+        if (payload.userId === user?.id) {
+          return {
+            ...current,
+            stats: { ...current.stats, unread: payload.unread || 0 },
+            unreadMessage: payload.unread ? current.unreadMessage : null,
+          };
+        }
+        return current;
+      });
     };
     const onPresence = (payload) => {
       liveOnline.current = Boolean(payload.online);
@@ -168,6 +222,8 @@ export function ChatProvider({ children }) {
             ...current.partner,
             displayName: payload.displayName || current.partner.displayName,
             photoUrl: payload.photoUrl || '',
+            mood: payload.mood ?? current.partner.mood,
+            moodEmoji: payload.moodEmoji ?? current.partner.moodEmoji,
           },
         };
       });
@@ -190,21 +246,49 @@ export function ChatProvider({ children }) {
         typingTimer = setTimeout(() => setPartnerActivity(''), 6000);
       }
     };
+    const onDeleted = ({ conversationId }) => {
+      if (conversationRef.current?.id === conversationId) scheduleRefresh();
+    };
+    const onEdited = ({ conversationId, messageId, text }) => {
+      setConversation((current) => {
+        if (!current || current.id !== conversationId || !current.lastMessage) return current;
+        return {
+          ...current,
+          lastMessage: {
+            ...current.lastMessage,
+            text: text || current.lastMessage.text,
+          },
+        };
+      });
+    };
+    const onPin = ({ conversationId, pinned, message }) => {
+      setConversation((current) => {
+        if (!current || current.id !== conversationId) return current;
+        return {
+          ...current,
+          pinnedMessageId: pinned ? message?.id || current.pinnedMessageId : null,
+          pinnedMessage: pinned ? message : null,
+        };
+      });
+    };
+    const onNudge = () => setNudgeAt(Date.now());
 
     next.on('connect', onConnect);
     next.on('disconnect', onDisconnect);
     next.on('pair:joined', onPair);
-    const onDeleted = () => refreshConversation();
-    const onEdited = () => refreshConversation();
     next.on('message:new', onMessage);
     next.on('message:deleted', onDeleted);
     next.on('message:edited', onEdited);
+    next.on('message:pin', onPin);
+    next.on('conversation:unread', onUnread);
     next.on('presence', onPresence);
     next.on('profile:updated', onProfile);
     next.on('typing', onTyping);
+    next.on('shared:nudge', onNudge);
 
     return () => {
       clearTimeout(typingTimer);
+      clearTimeout(refreshTimer.current);
       appState.remove();
       next.off('connect', onConnect);
       next.off('disconnect', onDisconnect);
@@ -212,15 +296,18 @@ export function ChatProvider({ children }) {
       next.off('message:new', onMessage);
       next.off('message:deleted', onDeleted);
       next.off('message:edited', onEdited);
+      next.off('message:pin', onPin);
+      next.off('conversation:unread', onUnread);
       next.off('presence', onPresence);
       next.off('profile:updated', onProfile);
       next.off('typing', onTyping);
+      next.off('shared:nudge', onNudge);
       next.disconnect();
       setSocket(null);
       setConnected(false);
       setPartnerActivity('');
     };
-  }, [signedIn, token]);
+  }, [signedIn, token, user?.id, scheduleRefresh]);
 
   useEffect(() => {
     if (!user?.id || !conversation?.id) {
@@ -250,7 +337,8 @@ export function ChatProvider({ children }) {
   }, [user?.id]);
 
   useEffect(() => {
-    loadSpeakerPreference();
+    const timer = setTimeout(() => loadSpeakerPreference(), 0);
+    return () => clearTimeout(timer);
   }, []);
 
   useEffect(() => {
@@ -269,67 +357,64 @@ export function ChatProvider({ children }) {
   useEffect(() => {
     if (!signedIn || !user?.id) return undefined;
     let cancel = false;
-    loadPushEnabled(user.id)
-      .then((enabled) => {
-        if (cancel) return null;
-        return syncAccountPush({ authToken: token, enabled });
-      })
-      .catch(() => {});
+    const timer = setTimeout(() => {
+      loadPushEnabled(user.id)
+        .then((enabled) => {
+          if (cancel) return null;
+          return syncAccountPush({ authToken: token, enabled });
+        })
+        .catch(() => {});
+    }, 800);
     return () => {
       cancel = true;
+      clearTimeout(timer);
     };
   }, [signedIn, token, user?.id]);
 
-  const refreshConversation = useCallback(() => {
-    if (!token) return;
-    api('/api/conversation', { token })
-      .then((data) => {
-        if (!data.conversation) {
-          setConversation(null);
-          return;
-        }
-        setConversation((current) => {
-          const remote = data.conversation;
-          const next = {
-            ...remote,
-            partner: {
-              ...remote.partner,
-              online: current?.partner?.online || remote.partner.online,
-              lastSeenAt:
-                current?.partner?.lastSeenAt && remote.partner.lastSeenAt
-                  ? new Date(current.partner.lastSeenAt) >= new Date(remote.partner.lastSeenAt)
-                    ? current.partner.lastSeenAt
-                    : remote.partner.lastSeenAt
-                  : current?.partner?.lastSeenAt || remote.partner.lastSeenAt,
-            },
-          };
-          if (user?.id) saveConversation(user.id, next);
-          return next;
-        });
-      })
-      .catch(() => {});
-  }, [token, user?.id]);
+  const connectionValue = useMemo(
+    () => ({ socket, connected, partnerActivity, nudgeAt }),
+    [socket, connected, partnerActivity, nudgeAt]
+  );
 
-  const value = useMemo(
+  const conversationValue = useMemo(
     () => ({
-      socket,
-      connected,
       conversation,
       setConversation,
       conversationReady,
-      partnerActivity,
-      draft,
-      setDraft,
       refreshConversation,
     }),
-    [socket, connected, conversation, conversationReady, partnerActivity, draft, setDraft, refreshConversation]
+    [conversation, conversationReady, refreshConversation]
   );
 
-  return <ChatContext.Provider value={value}>{children}</ChatContext.Provider>;
+  const draftValue = useMemo(() => ({ draft, setDraft }), [draft, setDraft]);
+
+  return (
+    <ConnectionContext.Provider value={connectionValue}>
+      <ConversationContext.Provider value={conversationValue}>
+        <DraftContext.Provider value={draftValue}>{children}</DraftContext.Provider>
+      </ConversationContext.Provider>
+    </ConnectionContext.Provider>
+  );
 }
 
 export function useChat() {
-  const value = useContext(ChatContext);
-  if (!value) throw new Error('useChat must be used inside ChatProvider');
+  const connection = useContext(ConnectionContext);
+  const conversation = useContext(ConversationContext);
+  const draft = useContext(DraftContext);
+  if (!connection || !conversation || !draft) {
+    throw new Error('useChat must be used inside ChatProvider');
+  }
+  return { ...connection, ...conversation, ...draft };
+}
+
+export function useChatConnection() {
+  const value = useContext(ConnectionContext);
+  if (!value) throw new Error('useChatConnection must be used inside ChatProvider');
+  return value;
+}
+
+export function useChatConversation() {
+  const value = useContext(ConversationContext);
+  if (!value) throw new Error('useChatConversation must be used inside ChatProvider');
   return value;
 }

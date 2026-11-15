@@ -26,26 +26,79 @@ export function downsampleLevels(samples, count = 36) {
   return bars;
 }
 
-export function Waveform({ levels, progress = 0, color = '#1F6F62', dim = '#D5D0C8', onSeek }) {
+/**
+ * color  = already listened / played portion
+ * dim    = not yet listened / remaining portion
+ * At rest (progress 0), all bars use `dim` when heard=true, otherwise `color`
+ * so unplayed notes stay vivid and played notes look quieter — both always visible.
+ */
+export function Waveform({
+  levels,
+  progress = 0,
+  color = '#1F6F62',
+  dim = '#6A756F',
+  heard = false,
+  onSeek,
+  onLongPress,
+  showThumb = false,
+}) {
   const bars = levels?.length ? levels : [0.18, 0.28, 0.16, 0.34, 0.2, 0.3, 0.14, 0.26];
   const seekRef = useRef(onSeek);
+  const holdRef = useRef(onLongPress);
   const widthRef = useRef(1);
+  const holdTimer = useRef(null);
+  const held = useRef(false);
+  const moved = useRef(false);
   seekRef.current = onSeek;
+  holdRef.current = onLongPress;
+
+  function clearHold() {
+    if (holdTimer.current) {
+      clearTimeout(holdTimer.current);
+      holdTimer.current = null;
+    }
+  }
+
   const pan = useRef(
     PanResponder.create({
-      onStartShouldSetPanResponder: () => Boolean(seekRef.current),
-      onMoveShouldSetPanResponder: () => Boolean(seekRef.current),
+      onStartShouldSetPanResponder: () => Boolean(seekRef.current || holdRef.current),
+      onMoveShouldSetPanResponder: (_, gesture) =>
+        Boolean(seekRef.current) && (Math.abs(gesture.dx) > 4 || Math.abs(gesture.dy) > 4),
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: (event) => {
+        held.current = false;
+        moved.current = false;
+        clearHold();
+        holdTimer.current = setTimeout(() => {
+          held.current = true;
+          holdRef.current?.();
+        }, 250);
+        if (!seekRef.current) return;
         const ratio = event.nativeEvent.locationX / widthRef.current;
         seekRef.current?.(Math.max(0, Math.min(1, ratio)));
       },
-      onPanResponderMove: (event) => {
+      onPanResponderMove: (event, gesture) => {
+        if (Math.abs(gesture.dx) > 6 || Math.abs(gesture.dy) > 6) {
+          moved.current = true;
+          clearHold();
+        }
+        if (held.current || !seekRef.current) return;
         const ratio = event.nativeEvent.locationX / widthRef.current;
         seekRef.current?.(Math.max(0, Math.min(1, ratio)));
+      },
+      onPanResponderRelease: () => {
+        clearHold();
+      },
+      onPanResponderTerminate: () => {
+        clearHold();
       },
     })
   ).current;
+
+  const ratio = Math.max(0, Math.min(1, progress));
+  const thumbLeft = ratio * 100;
+  const scrubbing = ratio > 0;
+
   return (
     <View
       style={styles.row}
@@ -53,17 +106,35 @@ export function Waveform({ levels, progress = 0, color = '#1F6F62', dim = '#D5D0
         widthRef.current = event.nativeEvent.layout.width || 1;
       }}
       {...pan.panHandlers}
+      accessibilityRole={onSeek ? 'adjustable' : undefined}
+      accessibilityLabel={onSeek ? 'Voice waveform scrubber' : undefined}
     >
       {bars.map((level, index) => {
         const amount = typeof level === 'number' && level > 1 ? level / 100 : level;
-        const played = progress > 0 && (index + 0.5) / bars.length <= progress;
+        let barColor;
+        if (scrubbing) {
+          const listened = (index + 0.5) / bars.length <= ratio;
+          barColor = listened ? color : dim;
+        } else {
+          barColor = heard ? dim : color;
+        }
         return (
           <View
             key={index}
-            style={[styles.bar, { height: 4 + Math.max(0, Math.min(1, amount)) * 18, backgroundColor: played ? color : dim }]}
+            style={[
+              styles.bar,
+              {
+                height: 4 + Math.max(0, Math.min(1, amount)) * 18,
+                backgroundColor: barColor,
+                opacity: scrubbing ? 1 : heard ? 0.72 : 1,
+              },
+            ]}
           />
         );
       })}
+      {showThumb && scrubbing ? (
+        <View pointerEvents="none" style={[styles.thumb, { left: `${thumbLeft}%`, backgroundColor: color }]} />
+      ) : null}
     </View>
   );
 }
@@ -75,10 +146,24 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 2,
     height: 26,
+    position: 'relative',
   },
   bar: {
     flex: 1,
     maxWidth: 4,
     borderRadius: 2,
+  },
+  thumb: {
+    position: 'absolute',
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    marginLeft: -5,
+    top: 8,
+    elevation: 2,
+    shadowColor: '#000',
+    shadowOpacity: 0.2,
+    shadowRadius: 2,
+    shadowOffset: { width: 0, height: 1 },
   },
 });

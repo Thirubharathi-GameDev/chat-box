@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import * as LocalAuthentication from 'expo-local-authentication';
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { AppState, BackHandler, Modal, Pressable, Text, View } from 'react-native';
 import { useAuth } from '../auth/AuthContext';
@@ -127,7 +128,15 @@ export function AppLockProvider({ children }) {
   }
 
   async function finishSetup(intervalMs) {
-    const next = { pin: draft, intervalMs, failures: 0, lastHiddenAt: Date.now() };
+    let biometrics = false;
+    try {
+      const hasHardware = await LocalAuthentication.hasHardwareAsync();
+      const enrolled = hasHardware ? await LocalAuthentication.isEnrolledAsync() : false;
+      biometrics = enrolled;
+    } catch {
+      biometrics = false;
+    }
+    const next = { pin: draft, intervalMs, failures: 0, lastHiddenAt: Date.now(), biometrics };
     await saveLock(user.id, next);
     setLock(next);
     setSheet(null);
@@ -135,6 +144,32 @@ export function AppLockProvider({ children }) {
     setEntry('');
     setError('');
   }
+
+  async function unlockWithBiometrics() {
+    if (!lock?.biometrics) return;
+    try {
+      const result = await LocalAuthentication.authenticateAsync({
+        promptMessage: 'Unlock Kin',
+        cancelLabel: 'Use PIN',
+        disableDeviceFallback: true,
+      });
+      if (!result.success) return;
+      const next = { ...lock, failures: 0, lastHiddenAt: Date.now() };
+      setLock(next);
+      await saveLock(user.id, next);
+      setLocked(false);
+      setEntry('');
+      setError('');
+    } catch {
+      // Fall back to PIN.
+    }
+  }
+
+  useEffect(() => {
+    if (locked && lock?.biometrics) {
+      unlockWithBiometrics();
+    }
+  }, [locked]);
 
   async function submitEntry(value) {
     if (value.length < 4) return;
@@ -217,6 +252,7 @@ export function AppLockProvider({ children }) {
   const value = {
     enabled: Boolean(lock?.pin),
     intervalMs: lock?.intervalMs || LOCK_INTERVALS[0].ms,
+    biometrics: Boolean(lock?.biometrics),
     beginSetup() {
       setDraft('');
       setEntry('');
@@ -233,6 +269,18 @@ export function AppLockProvider({ children }) {
       const next = { ...lock, intervalMs, lastHiddenAt: Date.now() };
       setLock(next);
       await saveLock(user.id, next);
+    },
+    async setBiometrics(enabled) {
+      if (!user?.id || !lock?.pin) return;
+      if (enabled) {
+        const hasHardware = await LocalAuthentication.hasHardwareAsync();
+        const enrolled = hasHardware ? await LocalAuthentication.isEnrolledAsync() : false;
+        if (!enrolled) return false;
+      }
+      const next = { ...lock, biometrics: Boolean(enabled) };
+      setLock(next);
+      await saveLock(user.id, next);
+      return true;
     },
     cancelSetup() {
       setSheet(null);
@@ -253,6 +301,11 @@ export function AppLockProvider({ children }) {
             <Text style={{ color: colors.danger, fontFamily: font.medium, marginTop: 8, minHeight: 20 }}>{error}</Text>
             <PinDots length={entry.length} colors={colors} />
             <PinPad value={entry} onChange={changeEntry} colors={colors} />
+            {lock?.biometrics ? (
+              <Pressable onPress={unlockWithBiometrics} style={{ marginTop: 18, padding: 12 }}>
+                <Text style={{ color: colors.teal, fontFamily: font.semibold }}>Unlock with biometrics</Text>
+              </Pressable>
+            ) : null}
           </View>
         ) : null}
       </View>

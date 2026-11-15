@@ -13,14 +13,19 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AuthProvider, useAuth } from './src/auth/AuthContext';
 import { AppLockProvider } from './src/components/AppLock';
 import { ChatScreen } from './src/screens/ChatScreen';
+import { GalleryScreen } from './src/screens/GalleryScreen';
 import { HomeScreen } from './src/screens/HomeScreen';
 import { LoginScreen } from './src/screens/LoginScreen';
 import { NameScreen } from './src/screens/NameScreen';
+import { NotesScreen } from './src/screens/NotesScreen';
 import { PartnerScreen } from './src/screens/PartnerScreen';
 import { ProfileScreen } from './src/screens/ProfileScreen';
+import { SearchScreen } from './src/screens/SearchScreen';
+import { SessionsScreen } from './src/screens/SessionsScreen';
 import { StarredScreen } from './src/screens/StarredScreen';
 import { ChatProvider } from './src/state/ChatContext';
 import { ThemeProvider, useColors } from './src/theme';
+import { ToastProvider } from './src/toast';
 
 const Stack = createNativeStackNavigator();
 
@@ -49,6 +54,10 @@ function Routes() {
           <Stack.Screen name="Profile" component={ProfileScreen} />
           <Stack.Screen name="Starred" component={StarredScreen} />
           <Stack.Screen name="Partner" component={PartnerScreen} />
+          <Stack.Screen name="Search" component={SearchScreen} />
+          <Stack.Screen name="Gallery" component={GalleryScreen} />
+          <Stack.Screen name="Notes" component={NotesScreen} />
+          <Stack.Screen name="Sessions" component={SessionsScreen} />
         </>
       ) : null}
     </Stack.Navigator>
@@ -75,7 +84,9 @@ function Root() {
   return (
     <NavigationContainer>
       <StatusBar style="light" />
-      <Routes />
+      <ToastProvider>
+        <Routes />
+      </ToastProvider>
     </NavigationContainer>
   );
 }

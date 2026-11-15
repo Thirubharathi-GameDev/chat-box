@@ -4,6 +4,9 @@ app
 .git
 *.log
 **/*firebase-adminsdk*.json
+**/firebase-service-account.json
 .DS_Store
 server/node_modules
 server/.env
+**/*.md
+**/scripts

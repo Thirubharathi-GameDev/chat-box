@@ -41,11 +41,15 @@ export function signUpload(folder) {
   };
 }
 
-export function uploadBuffer(buffer, { folder, resourceType }) {
+export function uploadBuffer(buffer, { folder, resourceType, eager }) {
   ensureConfig();
   return new Promise((resolve, reject) => {
     const stream = cloudinary.uploader.upload_stream(
-      { folder, resource_type: resourceType },
+      {
+        folder,
+        resource_type: resourceType,
+        ...(eager ? { eager, eager_async: true } : {}),
+      },
       (error, result) => {
         if (error || !result?.secure_url) {
           reject(error || new Error('Upload failed'));

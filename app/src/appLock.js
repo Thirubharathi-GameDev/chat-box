@@ -25,6 +25,7 @@ export async function loadLock(userId) {
       intervalMs: interval.ms,
       failures: Math.max(0, Number(parsed.failures) || 0),
       lastHiddenAt: Number(parsed.lastHiddenAt) || 0,
+      biometrics: Boolean(parsed.biometrics),
     };
   } catch {
     return null;

@@ -1,26 +1,36 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
+import * as Haptics from 'expo-haptics';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { api } from '../api';
 import { useAuth } from '../auth/AuthContext';
 import { Avatar } from '../components/Avatar';
 import { PrimaryButton } from '../components/Field';
 import { Header } from '../components/Header';
 import { PairModal } from '../components/PairModal';
-import { listTime, partnerTitle, presenceLabel, previewLabel } from '../format';
+import { dayLabel, listTime, partnerTitle, presenceLabel, previewLabel } from '../format';
 import { useChat } from '../state/ChatContext';
 import { font, useColors } from '../theme';
+import { useToast } from '../toast';
 
 export function HomeScreen({ navigation }) {
   const insets = useSafeAreaInsets();
   const colors = useColors();
+  const toast = useToast();
   const styles = useMemo(() => makeHomeStyles(colors), [colors]);
   const { token, user, logout } = useAuth();
-  const { conversation, conversationReady, socket, connected, setConversation, draft, partnerActivity, refreshConversation } = useChat();
+  const { conversation, conversationReady, socket, connected, setConversation, draft, partnerActivity, refreshConversation, nudgeAt } = useChat();
   const [pairOpen, setPairOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const openChat = useRef(false);
+
+  useEffect(() => {
+    if (!nudgeAt) return;
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    toast.show('Thinking of you');
+  }, [nudgeAt]);
 
   useEffect(() => {
     if (!socket) return undefined;
@@ -138,6 +148,50 @@ export function HomeScreen({ navigation }) {
               <View style={styles.buttonGap} />
             )}
 
+            {(conversation.countdownAt || conversation.anniversaryAt || conversation.partner?.mood) ? (
+              <View style={styles.coupleBox}>
+                {conversation.partner?.moodEmoji || conversation.partner?.mood ? (
+                  <Text style={styles.coupleLine}>
+                    Mood · {conversation.partner.moodEmoji || ''} {conversation.partner.mood || ''}
+                  </Text>
+                ) : null}
+                {conversation.countdownAt ? (
+                  <Text style={styles.coupleLine}>
+                    {conversation.countdownLabel || 'Countdown'} · {dayLabel(conversation.countdownAt)}
+                  </Text>
+                ) : null}
+                {conversation.anniversaryAt ? (
+                  <Text style={styles.coupleLine}>Anniversary · {dayLabel(conversation.anniversaryAt)}</Text>
+                ) : null}
+              </View>
+            ) : null}
+
+            <View style={styles.quickRow}>
+              <Pressable
+                style={styles.quick}
+                onPress={async () => {
+                  try {
+                    await api('/api/shared/nudge', { token, method: 'POST', body: {} });
+                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+                    toast.show('Nudge sent');
+                  } catch (err) {
+                    Alert.alert('Nudge', err.message);
+                  }
+                }}
+              >
+                <Ionicons name="heart" size={18} color={colors.teal} />
+                <Text style={styles.quickText}>Nudge</Text>
+              </Pressable>
+              <Pressable style={styles.quick} onPress={() => navigation.navigate('Notes')}>
+                <Ionicons name="list-outline" size={18} color={colors.teal} />
+                <Text style={styles.quickText}>Notes</Text>
+              </Pressable>
+              <Pressable style={styles.quick} onPress={() => navigation.navigate('Gallery')}>
+                <Ionicons name="images-outline" size={18} color={colors.teal} />
+                <Text style={styles.quickText}>Gallery</Text>
+              </Pressable>
+            </View>
+
             <PrimaryButton label="Open chat" onPress={() => navigation.navigate('Chat')} />
           </View>
         </ScrollView>
@@ -167,6 +221,26 @@ export function HomeScreen({ navigation }) {
             >
               <Ionicons name="star-outline" size={20} color={colors.text} />
               <Text style={styles.menuLabel}>Starred messages</Text>
+            </Pressable>
+            <Pressable
+              style={styles.menuRow}
+              onPress={() => {
+                setMenuOpen(false);
+                navigation.navigate('Notes');
+              }}
+            >
+              <Ionicons name="list-outline" size={20} color={colors.text} />
+              <Text style={styles.menuLabel}>Shared notes</Text>
+            </Pressable>
+            <Pressable
+              style={styles.menuRow}
+              onPress={() => {
+                setMenuOpen(false);
+                navigation.navigate('Gallery');
+              }}
+            >
+              <Ionicons name="images-outline" size={20} color={colors.text} />
+              <Text style={styles.menuLabel}>Shared gallery</Text>
             </Pressable>
             <Pressable
               style={styles.menuRow}
@@ -236,6 +310,38 @@ function makeHomeStyles(colors) {
       color: colors.text,
       fontFamily: font.bold,
       fontSize: 26,
+    },
+    coupleBox: {
+      marginBottom: 12,
+      padding: 12,
+      borderRadius: 16,
+      backgroundColor: colors.background,
+      gap: 4,
+    },
+    coupleLine: {
+      color: colors.text,
+      fontFamily: font.medium,
+      fontSize: 13,
+    },
+    quickRow: {
+      flexDirection: 'row',
+      gap: 8,
+      marginBottom: 12,
+    },
+    quick: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      backgroundColor: colors.background,
+      borderRadius: 14,
+      paddingVertical: 12,
+    },
+    quickText: {
+      color: colors.text,
+      fontFamily: font.semibold,
+      fontSize: 13,
     },
     status: {
       marginTop: 4,

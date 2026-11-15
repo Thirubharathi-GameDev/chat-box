@@ -51,6 +51,33 @@ meRouter.patch(
   })
 );
 
+meRouter.patch(
+  '/mood',
+  asyncHandler(async (req, res) => {
+    const mood = String(req.body?.mood || '').trim().slice(0, 40);
+    const moodEmoji = String(req.body?.moodEmoji || '').trim().slice(0, 8);
+    req.user.mood = mood;
+    req.user.moodEmoji = moodEmoji;
+    await req.user.save();
+    emitProfileUpdate(req.user);
+    res.json({ user: publicUser(req.user) });
+  })
+);
+
+meRouter.patch(
+  '/e2ee',
+  asyncHandler(async (req, res) => {
+    const publicKey = String(req.body?.publicKey || '').trim().slice(0, 2000);
+    const enabled = Boolean(req.body?.enabled);
+    if (enabled && !publicKey) throw new HttpError(400, 'Public key is required.');
+    req.user.publicKey = enabled ? publicKey : '';
+    req.user.e2eeEnabled = enabled;
+    await req.user.save();
+    emitProfileUpdate(req.user);
+    res.json({ user: publicUser(req.user) });
+  })
+);
+
 meRouter.post(
   '/photo',
   (req, res, next) => {
