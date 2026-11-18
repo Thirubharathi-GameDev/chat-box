@@ -9,26 +9,24 @@ function dayKey(iso) {
 /**
  * Build inverted chat feed with day separators and an optional unread divider.
  * Each message is standalone (no clustering).
+ * When unreadAnchorId is set, the divider is inserted immediately before that message.
  */
-export function useChatFeed(messages, { unreadCount = 0 } = {}) {
+export function useChatFeed(messages, { unreadCount = 0, unreadAnchorId = '' } = {}) {
   return useMemo(() => {
     const items = [];
     let lastDay = '';
-    const unreadCutoff =
-      unreadCount > 0 && messages.length
-        ? Math.max(0, messages.length - unreadCount)
-        : -1;
+    const showUnread = unreadCount > 0 && Boolean(unreadAnchorId);
 
-    messages.forEach((message, index) => {
+    messages.forEach((message) => {
       const key = dayKey(message.createdAt);
       if (key !== lastDay) {
         items.push({ kind: 'day', key: `day-${key}`, label: dayLabel(message.createdAt) });
         lastDay = key;
       }
-      if (index === unreadCutoff && unreadCount > 0) {
+      if (showUnread && message.id && message.id === unreadAnchorId) {
         items.push({
           kind: 'unread',
-          key: `unread-${unreadCount}`,
+          key: `unread-${unreadCount}-${unreadAnchorId}`,
           label: unreadCount === 1 ? '1 unread message' : `${unreadCount} unread messages`,
         });
       }
@@ -41,7 +39,7 @@ export function useChatFeed(messages, { unreadCount = 0 } = {}) {
       });
     });
     return items.reverse();
-  }, [messages, unreadCount]);
+  }, [messages, unreadCount, unreadAnchorId]);
 }
 
 export { dayKey };

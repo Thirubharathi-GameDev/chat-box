@@ -6,7 +6,7 @@ import * as ImagePicker from 'expo-image-picker';
 import * as Notifications from 'expo-notifications';
 import * as Sharing from 'expo-sharing';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, AppState, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, AppState, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { api, isOfflineError, prefetchMediaSign, uploadMedia } from '../api';
 import {
@@ -15,6 +15,7 @@ import {
   loadMarks,
   loadMessages,
   loadMessagesAround,
+  loadMessagesBefore,
   localMediaUri,
   mergeWithLocal,
   persistMedia,
@@ -96,11 +97,13 @@ export function ChatScreen({ navigation, route }) {
   const playedVoiceRef = useRef(playedVoice);
   playedVoiceRef.current = playedVoice;
   const [unreadSnap, setUnreadSnap] = useState(0);
+  const [unreadAnchorId, setUnreadAnchorId] = useState('');
+  const unreadAnchored = useRef(false);
   const [replying, setReplying] = useState(null);
   const replyingRef = useRef(null);
   replyingRef.current = replying;
   const loadingOlder = useRef(false);
-  const allowOlder = useRef(false);
+  const initialSyncDone = useRef(false);
   const playbackRef = useRef(null);
   const typingOn = useRef(false);
   const typingTimer = useRef(null);
@@ -118,10 +121,10 @@ export function ChatScreen({ navigation, route }) {
   const [highlightId, setHighlightId] = useState(null);
   const [stickyDate, setStickyDate] = useState('');
   const [showJump, setShowJump] = useState(false);
+  const [jumping, setJumping] = useState(false);
   const draftText = useRef(draft.text || '');
   const draftApplied = useRef(false);
   const seededFocus = useRef('');
-  const focusTries = useRef(0);
   const focusLoading = useRef(false);
   const [focusTarget, setFocusTarget] = useState(null);
 
@@ -179,51 +182,71 @@ export function ChatScreen({ navigation, route }) {
 
   useEffect(() => {
     if (!conversationId) return;
+    unreadAnchored.current = false;
+    setUnreadAnchorId('');
     const unread = Number(conversation?.stats?.unread || 0);
     setUnreadSnap(unread > 0 ? unread : 0);
   }, [conversationId]);
 
   useEffect(() => {
+    if (!conversationId || !user?.id || unreadAnchored.current) return;
+    const count = unreadSnap;
+    if (count <= 0 || !messages.length) return;
+    const theirs = [];
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const message = messages[i];
+      if (!message?.id || message.senderId === user.id) continue;
+      theirs.push(message);
+      if (theirs.length >= count) break;
+    }
+    if (!theirs.length) return;
+    unreadAnchored.current = true;
+    setUnreadAnchorId(theirs[theirs.length - 1].id);
+  }, [conversationId, messages, unreadSnap, user?.id]);
+
+  useEffect(() => {
     if (!conversationId || !user?.id) return undefined;
     let cancel = false;
-    allowOlder.current = false;
+    initialSyncDone.current = false;
     setLoading(true);
     setShowJump(false);
     setStickyDate('');
     Promise.all([loadMessages(user.id, conversationId), loadMarks(user.id, conversationId)]).then(([cached, marks]) => {
       if (cancel) return;
       marksRef.current = marks;
-      if (cached.length) setMessages(applyMarks(cached, marks));
+      if (cached.length) {
+        setMessages(applyMarks(cached, marks));
+        // Allow local older pages while the network sync finishes.
+        setHasMore(true);
+      }
       // Open from local storage right away — network sync fills in afterward.
       setLoading(false);
-      setTimeout(() => {
-        allowOlder.current = true;
-      }, 400);
+      initialSyncDone.current = true;
     });
     api(`/api/conversation/${conversationId}/messages?limit=100`, { token, timeoutMs: 10000 })
       .then(async (data) => {
         if (cancel) return;
-        const [cached, marks] = await Promise.all([
-          loadMessages(user.id, conversationId),
-          loadMarks(user.id, conversationId),
-        ]);
+        const marks = await loadMarks(user.id, conversationId);
         marksRef.current = marks;
         const decrypted = [];
         for (const item of data.messages) {
           decrypted.push(await maybeDecrypt(item));
         }
-        const merged = applyMarks(mergeWithLocal(cached, decrypted), marks);
+        // Merge into whatever is already on screen (cache + any jump window).
+        const merged = applyMarks(mergeWithLocal(messagesRef.current, decrypted), marks);
         setMessages(merged);
-        setHasMore(data.hasMore);
+        setHasMore(Boolean(data.hasMore));
+        initialSyncDone.current = true;
         await saveMessages(user.id, conversationId, merged);
         warmMedia(merged).then((withFiles) => {
           if (cancel) return;
-          setMessages(withFiles);
+          setMessages((current) => mergeWithLocal(current, withFiles));
           saveMessages(user.id, conversationId, withFiles);
         });
       })
       .catch(async () => {
         if (cancel) return;
+        initialSyncDone.current = true;
         // Offline / slow net: keep whatever was already loaded from cache.
       });
     return () => {
@@ -235,24 +258,39 @@ export function ChatScreen({ navigation, route }) {
     const focusId = route.params?.focusId || route.params?.seedMessage?.id;
     if (!focusId || seededFocus.current === focusId) return;
     seededFocus.current = focusId;
-    focusTries.current = 0;
+    setJumping(true);
     setFocusTarget({ id: focusId, n: Date.now() });
   }, [route.params?.focusId, route.params?.seedMessage]);
+
+  function sameMessageIds(a, b) {
+    if (a === b) return true;
+    if (!a?.length && !b?.length) return true;
+    if ((a?.length || 0) !== (b?.length || 0)) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if ((a[i].id || a[i].clientId) !== (b[i].id || b[i].clientId)) return false;
+      if (a[i].status !== b[i].status) return false;
+      if (a[i].pending !== b[i].pending || a[i].waiting !== b[i].waiting) return false;
+      if (a[i].text !== b[i].text) return false;
+    }
+    return true;
+  }
 
   const pullLatest = useRef(async () => {});
   pullLatest.current = async () => {
     if (!conversationId || !token || !user?.id) return;
     try {
       const data = await api(`/api/conversation/${conversationId}/messages?limit=40`, { token });
-      const [cached, marks] = await Promise.all([
-        loadMessages(user.id, conversationId),
-        loadMarks(user.id, conversationId),
-      ]);
-      marksRef.current = marks;
-      const merged = applyMarks(mergeWithLocal(cached, data.messages), marks);
-      setMessages(merged);
-      setHasMore(Boolean(data.hasMore));
-      await saveMessages(user.id, conversationId, merged);
+      const marks = marksRef.current;
+      const decrypted = [];
+      for (const item of data.messages || []) {
+        decrypted.push(await maybeDecrypt(item));
+      }
+      // Keep older pages already scrolled into memory; only fold in the latest slice.
+      const merged = applyMarks(mergeWithLocal(messagesRef.current, decrypted), marks);
+      if (!sameMessageIds(messagesRef.current, merged)) {
+        setMessages(merged);
+        await saveMessages(user.id, conversationId, merged);
+      }
       if (focused.current && socket?.connected) {
         socket.emit('chat:open', { conversationId });
       }
@@ -396,6 +434,8 @@ export function ChatScreen({ navigation, route }) {
         focused.current = false;
         setOpenConversation('');
         setUnreadSnap(0);
+        setUnreadAnchorId('');
+        unreadAnchored.current = false;
         clearInterval(syncTimer);
         socket?.off('connect', onConnect);
         appState.remove();
@@ -521,30 +561,60 @@ export function ChatScreen({ navigation, route }) {
     return undefined;
   }, [connected, messages]);
 
-  const feed = useChatFeed(messages, { unreadCount: unreadSnap });
+  const feed = useChatFeed(messages, { unreadCount: unreadSnap, unreadAnchorId });
   const highlightQuery = route.params?.highlightQuery || '';
 
   async function loadOlder() {
-    if (!allowOlder.current || !hasMore || loadingOlder.current || messages.length === 0) return;
+    if (!initialSyncDone.current || !hasMore || loadingOlder.current) return;
+    const existing = messagesRef.current;
+    if (!existing.length) return;
     loadingOlder.current = true;
     try {
-      const oldest = messages[0].createdAt;
-      const data = await api(
-        `/api/conversation/${conversationId}/messages?limit=50&before=${encodeURIComponent(oldest)}`,
-        { token }
-      );
-      const older = [];
-      for (const item of data.messages) {
-        if (messages.some((current) => current.id === item.id)) continue;
-        older.push(await maybeDecrypt(item));
+      const oldest = existing[0];
+      const oldestTs = oldest.ts || new Date(oldest.createdAt).getTime();
+      const existingIds = new Set(existing.map((item) => item.id).filter(Boolean));
+      let older = [];
+      let more = false;
+
+      if (user?.id && conversationId && Number.isFinite(oldestTs)) {
+        const localOlder = await loadMessagesBefore(user.id, conversationId, oldestTs, { limit: 50 });
+        older = applyMarks(
+          localOlder.filter((item) => item.id && !existingIds.has(item.id)),
+          marksRef.current
+        );
+        more = localOlder.length >= 50;
       }
-      const marked = applyMarks(older, marksRef.current);
-      const warmed = await warmMedia(marked);
-      const existing = messagesRef.current;
-      const ids = new Set(existing.map((item) => item.id));
-      const merged = [...warmed.filter((item) => !ids.has(item.id)), ...existing];
+
+      try {
+        const data = await api(
+          `/api/conversation/${conversationId}/messages?limit=50&before=${encodeURIComponent(oldest.createdAt)}`,
+          { token }
+        );
+        const remote = [];
+        for (const item of data.messages || []) {
+          if (!item.id || existingIds.has(item.id) || older.some((row) => row.id === item.id)) continue;
+          remote.push(await maybeDecrypt(item));
+        }
+        if (remote.length) {
+          older = [...applyMarks(remote, marksRef.current), ...older].sort((a, b) => (a.ts || 0) - (b.ts || 0));
+        }
+        more = Boolean(data.hasMore);
+      } catch {
+        // Offline: keep whatever local older pages we already found.
+        if (!older.length) more = false;
+      }
+
+      if (!older.length) {
+        setHasMore(more);
+        return;
+      }
+
+      const warmed = await warmMedia(older);
+      const live = messagesRef.current;
+      const ids = new Set(live.map((item) => item.id).filter(Boolean));
+      const merged = [...warmed.filter((item) => item.id && !ids.has(item.id)), ...live];
       setMessages(merged);
-      setHasMore(data.hasMore);
+      setHasMore(more);
       if (user?.id && conversationId) {
         await saveMessages(user.id, conversationId, merged);
       }
@@ -557,7 +627,7 @@ export function ChatScreen({ navigation, route }) {
 
   function focusMessage(id) {
     if (!id) return;
-    focusTries.current = 0;
+    setJumping(true);
     setFocusTarget({ id, n: Date.now() });
   }
 
@@ -616,24 +686,25 @@ export function ChatScreen({ navigation, route }) {
 
   useEffect(() => {
     const focusId = focusTarget?.id || route.params?.focusId;
-    if (!focusId) {
-      focusTries.current = 0;
-      return undefined;
-    }
+    if (!focusId) return undefined;
     if (loading) return undefined;
 
     const index = feed.findIndex((item) => item.kind === 'message' && item.message.id === focusId);
     if (index >= 0) {
       const id = focusId;
       setHighlightId(id);
-      requestAnimationFrame(() => {
-        setTimeout(() => {
-          try {
-            listRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.45 });
-          } catch {
-            listRef.current?.scrollToOffset?.({ offset: 0, animated: true });
+      setJumping(false);
+      const tryScroll = (attempt = 0) => {
+        try {
+          listRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.45 });
+        } catch {
+          if (attempt < 4) {
+            setTimeout(() => tryScroll(attempt + 1), 120 + attempt * 80);
           }
-        }, 160);
+        }
+      };
+      requestAnimationFrame(() => {
+        setTimeout(() => tryScroll(0), 160);
       });
       setTimeout(() => setHighlightId((current) => (current === id ? null : current)), 1800);
       setFocusTarget(null);
@@ -642,17 +713,13 @@ export function ChatScreen({ navigation, route }) {
     }
 
     if (focusLoading.current) return undefined;
-    if (focusTries.current >= 3) {
-      setFocusTarget(null);
-      clearFocusParams();
-      return undefined;
-    }
 
-    focusTries.current += 1;
     focusLoading.current = true;
+    setJumping(true);
     ensureFocusLoaded(focusId)
       .then((ok) => {
         if (!ok) {
+          setJumping(false);
           setFocusTarget(null);
           clearFocusParams();
           return;
@@ -684,6 +751,8 @@ export function ChatScreen({ navigation, route }) {
     listRef.current?.scrollToOffset({ offset: 0, animated: true });
     setShowJump(false);
     setUnreadSnap(0);
+    setUnreadAnchorId('');
+    unreadAnchored.current = true;
   }
 
   function openStickers() {
@@ -1639,6 +1708,12 @@ export function ChatScreen({ navigation, route }) {
               ) : null}
             </Pressable>
           ) : null}
+          {jumping ? (
+            <View style={styles.jumpOverlay} pointerEvents="auto">
+              <ActivityIndicator color={colors.teal} size="large" />
+              <Text style={styles.jumpOverlayText}>Finding message…</Text>
+            </View>
+          ) : null}
         </View>
       )}
       {!loading && messages.length === 0 ? <Text style={styles.hello}>Say hello.</Text> : null}
@@ -1821,6 +1896,20 @@ function makeChatStyles(colors) {
     paddingVertical: 5,
     fontSize: 12,
     fontFamily: font.bold,
+  },
+  jumpOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.background,
+    opacity: 0.96,
+    zIndex: 4,
+    gap: 12,
+  },
+  jumpOverlayText: {
+    color: colors.muted,
+    fontFamily: font.medium,
+    fontSize: 14,
   },
   });
 }

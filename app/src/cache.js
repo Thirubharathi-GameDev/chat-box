@@ -1,6 +1,13 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Directory, File, Paths } from 'expo-file-system';
-import { loadMessagesAroundDb, loadMessagesDb, searchMessagesDb, upsertMessagesDb, withTs } from './db';
+import {
+  loadMessagesAroundDb,
+  loadMessagesBeforeDb,
+  loadMessagesDb,
+  searchMessagesDb,
+  upsertMessagesDb,
+  withTs,
+} from './db';
 
 const LIMIT = 5000;
 
@@ -70,20 +77,34 @@ function slimMessage(message) {
   };
 }
 
+function dedupePending(messages) {
+  const sentClients = new Set();
+  messages.forEach((message) => {
+    if (message?.id && message.clientId) sentClients.add(message.clientId);
+  });
+  return messages.filter((message) => {
+    if (message?.id) return true;
+    if (message?.clientId && sentClients.has(message.clientId)) return false;
+    return true;
+  });
+}
+
 export async function loadMessages(userId, conversationId) {
   const fromDb = await loadMessagesDb(userId, conversationId, { limit: 200 });
-  if (fromDb.length) return fromDb.map(slimMessage);
+  if (fromDb.length) return dedupePending(fromDb.map(slimMessage));
   try {
     const raw = await AsyncStorage.getItem(`chatbox.messages.${userId}.${conversationId}`);
     const parsed = raw ? JSON.parse(raw) : [];
     if (!Array.isArray(parsed) || !parsed.length) return [];
-    const migrated = parsed.map((message) => {
-      const base = withTs(message);
-      if (!base.id && base.local && !base.failed) {
-        return slimMessage({ ...base, waiting: true, pending: true, failed: false });
-      }
-      return slimMessage(base);
-    });
+    const migrated = dedupePending(
+      parsed.map((message) => {
+        const base = withTs(message);
+        if (!base.id && base.local && !base.failed) {
+          return slimMessage({ ...base, waiting: true, pending: true, failed: false });
+        }
+        return slimMessage(base);
+      })
+    );
     await upsertMessagesDb(userId, conversationId, migrated);
     return migrated;
   } catch {
@@ -115,6 +136,11 @@ export async function searchCachedMessages(userId, conversationId, query) {
 export async function loadMessagesAround(userId, conversationId, messageId, options) {
   const rows = await loadMessagesAroundDb(userId, conversationId, messageId, options);
   return rows.map(slimMessage);
+}
+
+export async function loadMessagesBefore(userId, conversationId, beforeTs, options) {
+  const rows = await loadMessagesBeforeDb(userId, conversationId, beforeTs, options);
+  return dedupePending(rows.map(slimMessage));
 }
 
 export function mergeWithLocal(cached, incoming) {
@@ -152,8 +178,12 @@ export function mergeWithLocal(cached, incoming) {
     (message) => !message.id && message.local && (message.waiting || message.pending || message.failed)
   );
   unsent.forEach((message) => {
-    if (message.clientId && byId.has(message.id)) return;
-    if (message.clientId && byClient.has(message.clientId) && byClient.get(message.clientId)?.id) return;
+    if (!message.clientId) {
+      remember(message);
+      return;
+    }
+    const known = byClient.get(message.clientId);
+    if (known?.id) return;
     remember(message);
   });
 
@@ -164,7 +194,7 @@ export function mergeWithLocal(cached, incoming) {
     merged.push(message);
   });
 
-  return merged.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  return dedupePending(merged).sort((a, b) => (a.ts || 0) - (b.ts || 0));
 }
 
 export async function loadConversation(userId) {

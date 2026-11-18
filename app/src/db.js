@@ -139,6 +139,12 @@ export async function upsertMessagesDb(userId, conversationId, messages) {
             JSON.stringify(withTs(message)),
           ]
         );
+        // Pending rows were keyed by clientId; once the server id exists, drop the old key.
+        if (message.id && message.clientId && message.clientId !== message.id) {
+          await db.runAsync(`DELETE FROM messages WHERE key = ?`, [
+            `${userId}:${conversationId}:${message.clientId}`,
+          ]);
+        }
       }
     });
     await db.runAsync(
@@ -152,6 +158,32 @@ export async function upsertMessagesDb(userId, conversationId, messages) {
     );
   } catch {
     // Chat still works from memory if local DB fails.
+  }
+}
+
+export async function loadMessagesBeforeDb(userId, conversationId, beforeTs, { limit = 50 } = {}) {
+  if (!userId || !conversationId || !Number.isFinite(beforeTs)) return [];
+  try {
+    const db = await getDb();
+    const rows = await db.getAllAsync(
+      `SELECT payload FROM messages
+       WHERE user_id = ? AND conversation_id = ? AND created_at < ?
+       ORDER BY created_at DESC
+       LIMIT ?`,
+      [userId, conversationId, beforeTs, limit]
+    );
+    return rows
+      .map((row) => {
+        try {
+          return withTs(JSON.parse(row.payload));
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .reverse();
+  } catch {
+    return [];
   }
 }
 

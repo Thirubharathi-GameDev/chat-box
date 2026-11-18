@@ -153,7 +153,10 @@ export function StarredScreen({ navigation }) {
         if (!around.some((item) => item.id === message.id)) {
           around = [...around, { ...message, starred: true }];
         }
-        await saveMessages(user.id, conversation.id, around);
+      }
+      if (around.length) {
+        const existing = await loadMessages(user.id, conversation.id);
+        await saveMessages(user.id, conversation.id, [...existing, ...around]);
       }
     } catch {
       // Chat screen will still try to load around the message.

@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import Constants from 'expo-constants';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as ImagePicker from 'expo-image-picker';
 import * as Sharing from 'expo-sharing';
@@ -450,6 +451,18 @@ export function ProfileScreen({ navigation }) {
         </View>
 
         <PrimaryButton label="Save" onPress={saveProfile} busy={saving} icon="check" />
+
+        <Text
+          style={{
+            marginTop: 28,
+            textAlign: 'center',
+            color: colors.muted,
+            fontFamily: font.medium,
+            fontSize: 13,
+          }}
+        >
+          Version {'1.0.5'}
+        </Text>
       </ScrollView>
     </KeyboardScreen>
   );
