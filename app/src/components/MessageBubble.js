@@ -3,7 +3,7 @@ import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import { memo, useMemo, useRef } from 'react';
 import { ActivityIndicator, Animated, Linking, PanResponder, Pressable, StyleSheet, Text, View } from 'react-native';
-import { displayUri } from '../cache';
+import { displayUri, fullMediaUri } from '../cache';
 import { durationLabel, timeLabel } from '../format';
 import { useSpeaker } from '../speaker';
 import { font, useColors } from '../theme';
@@ -275,14 +275,14 @@ function MessageBubbleComponent({
                 />
                 {isMedia && imageUri ? (
                   <Pressable
-                    onPress={() => onOpenImage(imageUri)}
+                    onPress={() => onOpenImage?.(message)}
                     onLongPress={hold}
                     delayLongPress={250}
                     accessibilityRole="imagebutton"
                     accessibilityLabel={message.type === 'gif' ? 'Open GIF' : 'Open photo'}
                   >
                     <Image
-                      source={{ uri: message.localPath || message.mediaUrl || imageUri }}
+                      source={{ uri: fullMediaUri(message) || imageUri }}
                       style={message.type === 'gif' ? styles.gif : styles.image}
                       contentFit="cover"
                       recyclingKey={message.id || message.clientId}

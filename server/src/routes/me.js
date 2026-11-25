@@ -109,7 +109,10 @@ meRouter.post(
 meRouter.post(
   '/delivered',
   asyncHandler(async (req, res) => {
-    await acknowledgeDelivery(req.user._id);
+    const messageId = typeof req.body?.messageId === 'string' ? req.body.messageId.trim() : '';
+    const conversationId =
+      typeof req.body?.conversationId === 'string' ? req.body.conversationId.trim() : '';
+    await acknowledgeDelivery(req.user._id, { messageId, conversationId });
     res.json({ ok: true });
   })
 );

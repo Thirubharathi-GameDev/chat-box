@@ -2,10 +2,11 @@ import { Image } from 'expo-image';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, Alert, Dimensions, FlatList, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, Dimensions, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
 import { api } from '../api';
 import { useAuth } from '../auth/AuthContext';
 import { Header } from '../components/Header';
+import { MediaViewer } from '../components/MediaViewer';
 import { useChat } from '../state/ChatContext';
 import { font, useColors } from '../theme';
 
@@ -61,6 +62,15 @@ export function GalleryScreen({ navigation }) {
     }
   }
 
+  function openViewer(item) {
+    const media = items.filter((row) => row.mediaUrl);
+    // Gallery API returns newest-first; reverse so swipe matches chat (older → newer).
+    const chronological = [...media].reverse();
+    const uris = chronological.map((row) => row.mediaUrl);
+    const index = chronological.findIndex((row) => row.id === item.id);
+    setViewer({ uris, index: index < 0 ? 0 : index });
+  }
+
   return (
     <View style={styles.screen}>
       <Header title="Shared gallery" onBack={() => navigation.goBack()} />
@@ -76,7 +86,7 @@ export function GalleryScreen({ navigation }) {
             load(items[items.length - 1].createdAt).catch(() => {});
           }}
           renderItem={({ item }) => (
-            <Pressable onPress={() => setViewer(item)}>
+            <Pressable onPress={() => openViewer(item)}>
               <Image
                 source={{ uri: item.thumbUrl || item.mediaUrl }}
                 style={styles.tile}
@@ -87,18 +97,12 @@ export function GalleryScreen({ navigation }) {
           ListEmptyComponent={<Text style={styles.empty}>No photos yet.</Text>}
         />
       )}
-      <Modal visible={Boolean(viewer)} transparent animationType="fade" onRequestClose={() => setViewer(null)}>
-        <Pressable style={styles.viewer} onPress={() => setViewer(null)}>
-          {viewer ? (
-            <>
-              <Image source={{ uri: viewer.mediaUrl }} style={styles.full} contentFit="contain" />
-              <Pressable style={styles.save} onPress={() => shareImage(viewer.mediaUrl)}>
-                <Text style={styles.saveText}>Share / Save</Text>
-              </Pressable>
-            </>
-          ) : null}
-        </Pressable>
-      </Modal>
+      <MediaViewer
+        uris={viewer?.uris}
+        index={viewer?.index || 0}
+        onClose={() => setViewer(null)}
+        onShare={shareImage}
+      />
     </View>
   );
 }
@@ -108,16 +112,5 @@ function makeStyles(colors) {
     screen: { flex: 1, backgroundColor: colors.background },
     tile: { width: SIZE, height: SIZE, margin: 1, backgroundColor: colors.shell },
     empty: { color: colors.muted, textAlign: 'center', marginTop: 40, fontFamily: font.medium },
-    viewer: { flex: 1, backgroundColor: '#000', justifyContent: 'center' },
-    full: { width: '100%', height: '80%' },
-    save: {
-      alignSelf: 'center',
-      backgroundColor: colors.header,
-      paddingHorizontal: 18,
-      paddingVertical: 10,
-      borderRadius: 20,
-      marginTop: 16,
-    },
-    saveText: { color: colors.onHeader, fontFamily: font.semibold },
   });
 }

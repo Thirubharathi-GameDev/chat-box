@@ -37,6 +37,11 @@ export function displayUri(message) {
   return message?.localPath || message?.thumbUrl || message?.mediaUrl || '';
 }
 
+/** Full-resolution image/voice URI for viewer, share, and resend (never the square thumb). */
+export function fullMediaUri(message) {
+  return message?.localPath || message?.mediaUrl || message?.local?.uri || '';
+}
+
 export function localMediaUri(message) {
   const candidates = [message?.localPath, message?.local?.uri];
   return candidates.find((value) => value && !/^https?:/i.test(value)) || '';

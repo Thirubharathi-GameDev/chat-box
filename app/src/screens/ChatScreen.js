@@ -11,7 +11,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { api, isOfflineError, prefetchMediaSign, uploadMedia } from '../api';
 import {
   applyMarks,
-  displayUri,
+  fullMediaUri,
   loadMarks,
   loadMessages,
   loadMessagesAround,
@@ -90,7 +90,7 @@ export function ChatScreen({ navigation, route }) {
   const [voiceBusy, setVoiceBusy] = useState({});
   const [playProgress, setPlayProgress] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
-  const [viewer, setViewer] = useState(null);
+  const [viewer, setViewer] = useState(null); // { uris, index }
   const [gifOpen, setGifOpen] = useState(false);
   const [pickerTab, setPickerTab] = useState('stickers');
   const [playedVoice, setPlayedVoice] = useState(() => new Set());
@@ -1397,6 +1397,24 @@ export function ChatScreen({ navigation, route }) {
     Haptics.selectionAsync().catch(() => {});
   }
 
+  function openImage(message) {
+    if (!message || message.deleted) return;
+    const media = messagesRef.current.filter(
+      (item) =>
+        !item.deleted &&
+        (item.type === 'image' || item.type === 'gif') &&
+        fullMediaUri(item)
+    );
+    const uris = media.map((item) => fullMediaUri(item));
+    const key = message.id || message.clientId;
+    const index = Math.max(
+      0,
+      media.findIndex((item) => (item.id || item.clientId) === key)
+    );
+    if (!uris.length) return;
+    setViewer({ uris, index: index < 0 ? 0 : index });
+  }
+
   async function shareHeld() {
     const message = held;
     setHeld(null);
@@ -1411,7 +1429,7 @@ export function ChatScreen({ navigation, route }) {
         toast.show('Copied to share');
         return;
       }
-      const uri = displayUri(message) || message.mediaUrl;
+      const uri = fullMediaUri(message);
       if (!uri) return;
       if (await Sharing.isAvailableAsync()) {
         await Sharing.shareAsync(uri);
@@ -1431,7 +1449,7 @@ export function ChatScreen({ navigation, route }) {
       return;
     }
     if (message.type === 'image') {
-      const uri = displayUri(message) || message.mediaUrl;
+      const uri = fullMediaUri(message);
       if (!uri) return;
       const mediaUrl = /^https?:/i.test(message.mediaUrl || '') ? message.mediaUrl : '';
       sendPayload({ type: 'image', uri, mediaUrl });
@@ -1675,7 +1693,7 @@ export function ChatScreen({ navigation, route }) {
                   voiceDownloading={Boolean(item.message.id && voiceBusy[item.message.id])}
                   voicePlayed={playedVoice.has(item.message.id) || playedVoice.has(item.message.clientId)}
                   onToggleSpeaker={switchSpeaker}
-                  onOpenImage={setViewer}
+                  onOpenImage={openImage}
                   onReply={startReply}
                   onJump={focusMessage}
                   onHold={setHeld}
@@ -1767,7 +1785,7 @@ export function ChatScreen({ navigation, route }) {
         onPickGif={sendGif}
         onPickSticker={sendSticker}
       />
-      <MediaViewer uri={viewer} onClose={() => setViewer(null)} />
+      <MediaViewer uris={viewer?.uris} index={viewer?.index || 0} onClose={() => setViewer(null)} />
     </KeyboardScreen>
   );
 }

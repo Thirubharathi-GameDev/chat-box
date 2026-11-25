@@ -56,13 +56,13 @@ sharedRouter.post(
   '/nudge',
   asyncHandler(async (req, res) => {
     if (!req.user.partnerId) throw new HttpError(400, 'Connect with someone first.');
-    const partner = await User.findById(req.user.partnerId).select('pushToken');
+    const partner = await User.findById(req.user.partnerId).select('pushToken partnerNickname');
     if (!partner?.pushToken) {
       res.json({ ok: true, delivered: false });
       return;
     }
     await sendPush(partner.pushToken, {
-      title: req.user.displayName || req.user.userId,
+      title: partner.partnerNickname?.trim() || req.user.displayName || req.user.userId,
       body: 'Thinking of you 💛',
       badge: 1,
       data: { type: 'nudge' },

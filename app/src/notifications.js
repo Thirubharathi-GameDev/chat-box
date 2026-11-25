@@ -31,12 +31,44 @@ try {
   // Remote notifications are not available inside Expo Go.
 }
 
+function pushDeliveryBody(data = {}) {
+  // Ignore non-chat pushes (e.g. nudge).
+  if (data.type === 'nudge') return null;
+  const body = {};
+  if (data.messageId) body.messageId = String(data.messageId);
+  if (data.conversationId) body.conversationId = String(data.conversationId);
+  // Always ack chat pushes; empty body marks all pending as delivered.
+  return body;
+}
+
+function ackPushDelivery(authToken, data) {
+  const body = pushDeliveryBody(data);
+  if (!body) return;
+  api('/api/me/delivered', { token: authToken, method: 'POST', body }).catch(() => {});
+}
+
+/** Gray double-tick when the partner's device receives (or opens) a message push. */
 export function watchDelivery(authToken) {
   if (!authToken) return () => {};
-  const received = Notifications.addNotificationReceivedListener(() => {
-    api('/api/me/delivered', { token: authToken, method: 'POST', body: {} }).catch(() => {});
+
+  const received = Notifications.addNotificationReceivedListener((notification) => {
+    ackPushDelivery(authToken, notification?.request?.content?.data || {});
   });
-  return () => received.remove();
+  const opened = Notifications.addNotificationResponseReceivedListener((response) => {
+    ackPushDelivery(authToken, response?.notification?.request?.content?.data || {});
+  });
+
+  Notifications.getLastNotificationResponseAsync()
+    .then((response) => {
+      if (!response) return;
+      ackPushDelivery(authToken, response?.notification?.request?.content?.data || {});
+    })
+    .catch(() => {});
+
+  return () => {
+    received.remove();
+    opened.remove();
+  };
 }
 
 export async function setAppBadge(count) {

@@ -461,7 +461,7 @@ export function ProfileScreen({ navigation }) {
             fontSize: 13,
           }}
         >
-          Version {'1.0.5'}
+          Version {'1.0.6'}
         </Text>
       </ScrollView>
     </KeyboardScreen>

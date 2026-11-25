@@ -10,12 +10,14 @@ async function idsFor(filter) {
   return docs.map((doc) => doc._id);
 }
 
-export async function markDelivered(conversationId, recipientId) {
-  const ids = await idsFor({
+export async function markDelivered(conversationId, recipientId, onlyIds) {
+  const filter = {
     conversationId,
     senderId: { $ne: recipientId },
     $or: [{ status: 'sent' }, { status: { $exists: false } }],
-  });
+  };
+  if (onlyIds?.length) filter._id = { $in: onlyIds };
+  const ids = await idsFor(filter);
   if (!ids.length) return [];
   await Message.updateMany(
     { _id: { $in: ids }, $or: [{ status: 'sent' }, { status: { $exists: false } }] },

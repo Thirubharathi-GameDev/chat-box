@@ -150,9 +150,11 @@ async function broadcastPresence(userId, online) {
   });
 }
 
-async function publishReceipts(readerId, conversationId, status) {
+async function publishReceipts(readerId, conversationId, status, onlyIds) {
   const messageIds =
-    status === 'read' ? await markRead(conversationId, readerId) : await markDelivered(conversationId, readerId);
+    status === 'read'
+      ? await markRead(conversationId, readerId, onlyIds)
+      : await markDelivered(conversationId, readerId, onlyIds);
   if (!messageIds.length && status !== 'read') return;
   const user = await User.findById(readerId).select('partnerId').lean();
   if (!user?.partnerId) return;
@@ -172,12 +174,29 @@ async function publishReceipts(readerId, conversationId, status) {
   }
 }
 
-export async function acknowledgeDelivery(userId) {
+export async function acknowledgeDelivery(userId, { messageId, conversationId } = {}) {
   const user = await User.findById(userId).select('partnerId').lean();
   if (!user?.partnerId) return;
-  const conversation = await Conversation.findOne({ participants: userId }).select('_id').lean();
+  let conversation = null;
+  if (conversationId && mongoose.isValidObjectId(conversationId)) {
+    conversation = await Conversation.findOne({ _id: conversationId, participants: userId }).select('_id').lean();
+  }
+  if (!conversation) {
+    conversation = await Conversation.findOne({ participants: userId }).select('_id').lean();
+  }
   if (!conversation) return;
-  await publishReceipts(userId, conversation._id, 'delivered');
+  const onlyIds =
+    messageId && mongoose.isValidObjectId(messageId) ? [messageId] : undefined;
+  await publishReceipts(userId, conversation._id, 'delivered', onlyIds);
+}
+
+async function emitDelivered(senderId, conversationId, messageIds) {
+  if (!io || !senderId || !messageIds?.length) return;
+  io.to(userRoom(senderId)).emit('message:status', {
+    conversationId: String(conversationId),
+    status: 'delivered',
+    messageIds: messageIds.map(String),
+  });
 }
 
 async function notifyPartner(user, conversation, message) {
@@ -212,6 +231,9 @@ async function notifyPartner(user, conversation, message) {
         type: message.type,
       },
     });
+    // Push accepted by the device push service → gray double tick for the sender.
+    const deliveredIds = await markDelivered(conversation._id, partnerId, [message._id]);
+    await emitDelivered(user._id, conversation._id, deliveredIds);
   } catch (err) {
     logger.warn({ err: err.message }, 'Push failed');
   }
